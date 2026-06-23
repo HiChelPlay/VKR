@@ -4277,3 +4277,8 @@ class KnowledgeMenu:
                 if i > 0:
                     breadcrumb += " → "
                 breadcrumb += node.title
+        return breadcrumb
+        
+            def get_node_depth(self, user_id: int) -> int:
+                return len(self.current_path.get(user_id, []))
+
