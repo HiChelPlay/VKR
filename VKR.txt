@@ -1,0 +1,4279 @@
+1. Основной обработчик бота:
+import logging
+import asyncio
+import os
+import sys
+import json
+import uuid
+from pathlib import Path
+from datetime import datetime
+from typing import Dict, Any
+
+from aiogram import Bot, Dispatcher, types
+from aiogram.filters import Command
+from aiogram.types import (
+    ReplyKeyboardMarkup, KeyboardButton,
+    InlineKeyboardMarkup, InlineKeyboardButton,
+    FSInputFile
+)
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.storage.memory import MemoryStorage
+from decouple import config
+
+# Импортируем наши NLP модули
+from support_bot.nlp_processor import SupportBotNLP
+from support_bot.knowledge_base import KnowledgeBase
+from support_bot.ml_trainer import IntentClassifier
+
+# БД
+import asyncpg
+
+# Интерактивное меню
+from support_bot.knowledge_menu import KnowledgeMenu, MenuNodeType, MenuNode
+
+logger = logging.getLogger(__name__)
+
+# Глобальная переменная для БД
+db = None
+
+knowledge_menu = KnowledgeMenu()
+
+class Database:
+    """Класс для работы с базой данных"""
+
+    def __init__(self, dsn: str):
+        self.dsn = dsn
+        self.pool = None
+        self._role_cache = {}
+
+    async def connect(self):
+        self.pool = await asyncpg.create_pool(
+            self.dsn,
+            min_size=2,
+            max_size=10,
+            command_timeout=60
+        )
+        await self._load_roles_cache()
+        logger.info("Подключение к БД установлено")
+
+    async def close(self):
+        if self.pool:
+            await self.pool.close()
+            logger.info("Соединение с БД закрыто")
+
+    async def _load_roles_cache(self):
+        try:
+            async with self.pool.acquire() as conn:
+                roles = await conn.fetch("SELECT id, role_name FROM roles")
+                self._role_cache = {r['role_name']: r['id'] for r in roles}
+        except Exception as e:
+            logger.error(f"Ошибка загрузки ролей: {e}")
+
+    async def get_role_id(self, role_name: str) -> int:
+        if role_name in self._role_cache:
+            return self._role_cache[role_name]
+        async with self.pool.acquire() as conn:
+            role_id = await conn.fetchval("SELECT id FROM roles WHERE role_name = $1", role_name)
+            if role_id:
+                self._role_cache[role_name] = role_id
+            return role_id or 4
+
+    async def get_or_create_user(self, telegram_id: int, username: str = None,
+                                 first_name: str = None, last_name: str = None) -> dict:
+        async with self.pool.acquire() as conn:
+            user = await conn.fetchrow("""
+                SELECT u.id, u.telegram_id, u.username, u.first_name, u.last_name,
+                       r.role_name as role, cr.role_name as current_role
+                FROM users u
+                LEFT JOIN roles r ON u.role_id = r.id
+                LEFT JOIN roles cr ON u.current_role_id = cr.id
+                WHERE u.telegram_id = $1
+            """, telegram_id)
+
+            if user:
+                await conn.execute(
+                    "UPDATE users SET last_activity = NOW() WHERE telegram_id = $1",
+                    telegram_id
+                )
+                return dict(user)
+
+            admin_ids = config('ADMIN_IDS', '').split(',')
+            test_ids = config('TEST_IDS', '').split(',')
+            operator_ids = config('OPERATOR_IDS', '').split(',')
+
+            role_name = 'user'
+            if str(telegram_id) in admin_ids:
+                role_name = 'admin'
+            elif str(telegram_id) in operator_ids:
+                role_name = 'operator'
+            elif str(telegram_id) in test_ids:
+                role_name = 'tester'
+
+            role_id = await self.get_role_id(role_name)
+
+            await conn.execute("""
+                INSERT INTO users (telegram_id, username, first_name, last_name, role_id, current_role_id) 
+                VALUES ($1, $2, $3, $4, $5, $6)
+            """, telegram_id, username, first_name, last_name, role_id, role_id)
+
+            logger.info(f"Создан новый пользователь: {telegram_id} с ролью {role_name}")
+
+            user = await conn.fetchrow("""
+                SELECT u.id, u.telegram_id, u.username, u.first_name, u.last_name,
+                       r.role_name as role, cr.role_name as current_role
+                FROM users u
+                LEFT JOIN roles r ON u.role_id = r.id
+                LEFT JOIN roles cr ON u.current_role_id = cr.id
+                WHERE u.telegram_id = $1
+            """, telegram_id)
+            return dict(user)
+
+    # ============= МЕТОДЫ ДЛЯ ОПЕРАТОРСКИХ ДИАЛОГОВ =============
+
+    async def create_operator_conversation(self, user_id: int) -> int:
+        async with self.pool.acquire() as conn:
+            conv_id = await conn.fetchval("""
+                INSERT INTO operator_conversations (user_id, status) 
+                VALUES ($1, 'active') 
+                RETURNING id
+            """, user_id)
+            logger.info(f"Создан новый операторский диалог #{conv_id}")
+            return conv_id
+
+    async def get_active_operator_conversation(self, user_telegram_id: int) -> dict:
+        async with self.pool.acquire() as conn:
+            user = await conn.fetchval("SELECT id FROM users WHERE telegram_id = $1", user_telegram_id)
+            if not user:
+                return None
+
+            conv = await conn.fetchrow("""
+                SELECT id, user_id, operator_id, status 
+                FROM operator_conversations 
+                WHERE user_id = $1 AND status = 'active'
+                ORDER BY start_time DESC
+                LIMIT 1
+            """, user)
+
+            if conv:
+                return dict(conv)
+            return None
+
+    async def get_or_create_operator_conversation(self, user_telegram_id: int) -> dict:
+        conv = await self.get_active_operator_conversation(user_telegram_id)
+        if conv:
+            return conv
+
+        user = await self.get_or_create_user(user_telegram_id)
+        conv_id = await self.create_operator_conversation(user['id'])
+        return {'id': conv_id, 'user_id': user['id'], 'operator_id': None, 'status': 'active'}
+
+    async def assign_operator(self, user_telegram_id: int, operator_telegram_id: int):
+        async with self.pool.acquire() as conn:
+            operator = await conn.fetchval("SELECT id FROM users WHERE telegram_id = $1", operator_telegram_id)
+            if operator:
+                await conn.execute("""
+                    UPDATE operator_conversations 
+                    SET operator_id = $1 
+                    WHERE user_id = (SELECT id FROM users WHERE telegram_id = $2) 
+                    AND status = 'active'
+                """, operator, user_telegram_id)
+                logger.info(f"Оператор назначен на диалог пользователя {user_telegram_id}")
+
+    async def close_operator_conversation(self, user_telegram_id: int):
+        async with self.pool.acquire() as conn:
+            user = await conn.fetchval("SELECT id FROM users WHERE telegram_id = $1", user_telegram_id)
+            if user:
+                await conn.execute("""
+                    UPDATE operator_conversations 
+                    SET status = 'closed', end_time = NOW() 
+                    WHERE user_id = $1 AND status = 'active'
+                """, user)
+                logger.info(f"Операторский диалог пользователя {user_telegram_id} закрыт")
+
+    async def save_operator_message(self, conversation_id: int, sender_telegram_id: int,
+                                    message_text: str, sender_type: str) -> int:
+        async with self.pool.acquire() as conn:
+            sender = await conn.fetchval("SELECT id FROM users WHERE telegram_id = $1", sender_telegram_id)
+            if not sender:
+                logger.error(f"Отправитель с telegram_id {sender_telegram_id} не найден в БД")
+                return None
+
+            msg_id = await conn.fetchval("""
+                INSERT INTO operator_messages 
+                (conversation_id, sender_id, message_text) 
+                VALUES ($1, $2, $3) 
+                RETURNING id
+            """, conversation_id, sender, message_text)
+
+            logger.info(f"Сообщение #{msg_id} сохранено в операторском диалоге #{conversation_id}")
+            return msg_id
+
+    # ============= МЕТОДЫ ДЛЯ ДИАЛОГОВ С БОТОМ =============
+
+    async def get_active_bot_conversation_id(self, user_telegram_id: int) -> int:
+        async with self.pool.acquire() as conn:
+            user = await conn.fetchval("SELECT id FROM users WHERE telegram_id = $1", user_telegram_id)
+            if not user:
+                logger.warning(f"Пользователь {user_telegram_id} не найден в БД")
+                return None
+
+            conv_id = await conn.fetchval("""
+                SELECT id 
+                FROM bot_conversations 
+                WHERE user_id = $1 AND status = 'active'
+                ORDER BY start_time DESC
+                LIMIT 1
+            """, user)
+
+            if conv_id:
+                logger.info(f"Найден активный диалог с ботом id={conv_id}")
+            else:
+                logger.info(f"Активных диалогов с ботом для пользователя {user_telegram_id} не найдено")
+
+            return conv_id
+
+    async def create_bot_conversation(self, user_id: int) -> int:
+        async with self.pool.acquire() as conn:
+            conv_id = await conn.fetchval("""
+                INSERT INTO bot_conversations (user_id, status) 
+                VALUES ($1, 'active') 
+                RETURNING id
+            """, user_id)
+            logger.info(f"Создан новый диалог с ботом #{conv_id}")
+            return conv_id
+
+    async def get_or_create_bot_conversation_id(self, user_telegram_id: int) -> int:
+        conv_id = await self.get_active_bot_conversation_id(user_telegram_id)
+        if conv_id:
+            return conv_id
+
+        user = await self.get_or_create_user(user_telegram_id)
+        conv_id = await self.create_bot_conversation(user['id'])
+        logger.info(f"Создан новый диалог с ботом #{conv_id} для пользователя {user_telegram_id}")
+        return conv_id
+
+    async def close_bot_conversation(self, user_telegram_id: int):
+        async with self.pool.acquire() as conn:
+            user = await conn.fetchval("SELECT id FROM users WHERE telegram_id = $1", user_telegram_id)
+            if user:
+                result = await conn.execute("""
+                    UPDATE bot_conversations 
+                    SET status = 'closed', end_time = NOW() 
+                    WHERE user_id = $1 AND status = 'active'
+                """, user)
+                logger.info(f"Диалог с ботом пользователя {user_telegram_id} закрыт. Обновлено строк: {result}")
+
+    async def save_bot_message(self, user_telegram_id: int, message_text: str,
+                               sender_type: str, intent: str = None,
+                               confidence: float = None) -> int:
+        logger.info(f"=== save_bot_message ВЫЗВАН === user_id={user_telegram_id}, sender_type={sender_type}")
+
+        try:
+            async with self.pool.acquire() as conn:
+                user = await conn.fetchval("SELECT id FROM users WHERE telegram_id = $1", user_telegram_id)
+                logger.info(f"Шаг 1: Пользователь в БД: id={user}")
+
+                if not user:
+                    user_data = await self.get_or_create_user(user_telegram_id)
+                    user = user_data['id']
+                    logger.info(f"Создан новый пользователь с id={user}")
+
+                conv_id = await self.get_or_create_bot_conversation_id(user_telegram_id)
+                logger.info(f"Шаг 2: ID диалога с ботом: {conv_id}")
+
+                if not conv_id:
+                    logger.error(f"❌ Не удалось создать/получить диалог для пользователя {user_telegram_id}")
+                    return None
+
+                logger.info(f"Шаг 3: Вставляем сообщение в bot_messages...")
+                msg_id = await conn.fetchval("""
+                    INSERT INTO bot_messages 
+                    (conversation_id, message_text, sender_type, intent, confidence) 
+                    VALUES ($1, $2, $3, $4, $5) 
+                    RETURNING id
+                """, conv_id, message_text, sender_type, intent, confidence)
+
+                logger.info(f"Шаг 3: Сообщение вставлено, получен id={msg_id}")
+
+                if msg_id:
+                    await conn.execute("""
+                        UPDATE bot_conversations 
+                        SET message_count = message_count + 1 
+                        WHERE id = $1
+                    """, conv_id)
+                    logger.info(f"Шаг 4: Обновлен message_count для диалога {conv_id}")
+
+                logger.info(f"✅ Сообщение #{msg_id} сохранено в диалоге с ботом #{conv_id}")
+                return msg_id
+
+        except Exception as e:
+            logger.error(f"❌ Критическая ошибка в save_bot_message: {e}", exc_info=True)
+            return None
+
+    # ============= ОТЗЫВЫ =============
+    async def save_feedback(self, user_telegram_id: int, rating: int = None,
+                            feedback_text: str = None, conversation_id: int = None,
+                            conversation_type: str = None) -> int:
+        """Сохранить отзыв с возможностью привязки к диалогу"""
+        async with self.pool.acquire() as conn:
+            user = await conn.fetchval("SELECT id FROM users WHERE telegram_id = $1", user_telegram_id)
+            if not user:
+                user_data = await self.get_or_create_user(user_telegram_id)
+                user = user_data['id']
+
+            if rating is not None and feedback_text:
+                feedback_id = await conn.fetchval("""
+                    INSERT INTO feedbacks (user_id, rating, feedback_text, conversation_id, conversation_type) 
+                    VALUES ($1, $2, $3, $4, $5) 
+                    RETURNING id
+                """, user, rating, feedback_text, conversation_id, conversation_type)
+            elif rating is not None:
+                feedback_id = await conn.fetchval("""
+                    INSERT INTO feedbacks (user_id, rating, conversation_id, conversation_type) 
+                    VALUES ($1, $2, $3, $4) 
+                    RETURNING id
+                """, user, rating, conversation_id, conversation_type)
+            elif feedback_text:
+                feedback_id = await conn.fetchval("""
+                    INSERT INTO feedbacks (user_id, feedback_text, conversation_id, conversation_type) 
+                    VALUES ($1, $2, $3, $4) 
+                    RETURNING id
+                """, user, feedback_text, conversation_id, conversation_type)
+            else:
+                feedback_id = await conn.fetchval("""
+                    INSERT INTO feedbacks (user_id, conversation_id, conversation_type) 
+                    VALUES ($1, $2, $3) 
+                    RETURNING id
+                """, user, conversation_id, conversation_type)
+
+            logger.info(f"Получен отзыв #{feedback_id} от пользователя {user_telegram_id}")
+            return feedback_id
+
+    async def get_feedbacks(self, limit: int = 50) -> list:
+        """Получить последние отзывы из БД с именами пользователей"""
+        async with self.pool.acquire() as conn:
+            feedbacks = await conn.fetch("""
+                SELECT 
+                    id,
+                    telegram_id,
+                    username,
+                    first_name,
+                    last_name,
+                    rating,
+                    feedback_text,
+                    conversation_id,
+                    conversation_type,
+                    created_at,
+                    user_display_name
+                FROM v_feedbacks
+                LIMIT $1
+            """, limit)
+            return [dict(f) for f in feedbacks]
+
+    async def get_all_feedbacks(self) -> list:
+        """Получить ВСЕ отзывы из БД с именами пользователей"""
+        async with self.pool.acquire() as conn:
+            feedbacks = await conn.fetch("""
+                SELECT 
+                    id,
+                    telegram_id,
+                    username,
+                    first_name,
+                    last_name,
+                    rating,
+                    feedback_text,
+                    conversation_id,
+                    conversation_type,
+                    created_at,
+                    user_display_name
+                FROM v_feedbacks
+                ORDER BY created_at DESC
+            """)
+            return [dict(f) for f in feedbacks]
+
+    # ============= СТАТИСТИКА =============
+    async def get_bot_stats(self) -> dict:
+        async with self.pool.acquire() as conn:
+            stats = await conn.fetchrow("""
+                SELECT 
+                    (SELECT COUNT(*) FROM users) as total_users,
+                    (SELECT COUNT(*) FROM operator_conversations) as total_operator_conversations,
+                    (SELECT COUNT(*) FROM operator_conversations WHERE status = 'active') as active_operator_conversations,
+                    (SELECT COUNT(*) FROM bot_conversations) as total_bot_conversations,
+                    (SELECT COUNT(*) FROM bot_conversations WHERE status = 'active') as active_bot_conversations,
+                    (SELECT COUNT(*) FROM operator_messages) as total_operator_messages,
+                    (SELECT COUNT(*) FROM bot_messages) as total_bot_messages,
+                    (SELECT COUNT(*) FROM feedbacks) as total_feedbacks,
+                    (SELECT AVG(rating) FROM feedbacks) as avg_rating
+            """)
+            return dict(stats)
+
+    async def update_user_role(self, telegram_id: int, new_role: str):
+        async with self.pool.acquire() as conn:
+            new_role_id = await self.get_role_id(new_role)
+            await conn.execute("""
+                UPDATE users SET current_role_id = $1 WHERE telegram_id = $2
+            """, new_role_id, telegram_id)
+            logger.info(f"Роль пользователя {telegram_id} изменена на {new_role}")
+
+
+async def init_database():
+    global db
+    try:
+        dsn = f"postgresql://{config('DB_USER')}:{config('DB_PASSWORD')}@{config('DB_HOST')}:{config('DB_PORT')}/{config('DB_NAME')}"
+        db = Database(dsn)
+        await db.connect()
+        logger.info("База данных успешно подключена")
+        return True
+    except Exception as e:
+        logger.error(f"Ошибка подключения к БД: {e}")
+        return False
+
+
+class SafeFileHandler(logging.FileHandler):
+    def emit(self, record):
+        try:
+            super().emit(record)
+        except UnicodeEncodeError:
+            msg = record.getMessage()
+            replacements = {'🚀': '[ROCKET]', '✅': '[OK]', '❌': '[ERROR]', '⚠️': '[WARN]',
+                            '📊': '[STATS]', '📚': '[BOOK]', '🔐': '[LOCK]', '💳': '[CARD]',
+                            '🛠': '[TOOL]', '📋': '[CLIP]', '👋': '[WAVE]', 'ℹ️': '[INFO]',
+                            '📝': '[PEN]', '👨‍💼': '[OPERATOR]', '✉️': '[MAIL]', '🔄': '[REFRESH]',
+                            '📈': '[CHART]', '🎯': '[TARGET]', '👍': '[LIKE]', '👎': '[DISLIKE]',
+                            '✏️': '[PENCIL]', '⚙️': '[GEAR]', '💡': '[IDEA]', '📧': '[EMAIL]',
+                            '📱': '[PHONE]', '🤖': '[BOT]', '🧠': '[BRAIN]', '🗑': '[TRASH]',
+                            '🔍': '[SEARCH]', '⭐': '[STAR]', '🔚': '[END]', '◀️': '[BACK]'}
+            for emoji, text in replacements.items():
+                msg = msg.replace(emoji, text)
+            record.msg = msg
+            super().emit(record)
+
+
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+    handlers=[SafeFileHandler('bot.log', encoding='utf-8'), logging.StreamHandler(sys.stdout)]
+)
+
+logger = logging.getLogger(__name__)
+
+bot = Bot(token=config('TOKEN'))
+storage = MemoryStorage()
+dp = Dispatcher(storage=storage)
+
+
+class SupportStates(StatesGroup):
+    waiting_for_question = State()
+    waiting_for_feedback = State()
+    waiting_for_intent_correction = State()
+    waiting_for_operator = State()
+    admin_replying = State()
+    waiting_for_role_switch = State()
+    waiting_for_rating = State()
+    waiting_for_written_feedback = State()
+    waiting_for_operator_rating = State()
+    waiting_for_operator_written_feedback = State()
+    waiting_for_direct_feedback = State()
+    waiting_for_direct_feedback_text_only = State()
+    waiting_for_direct_feedback_text_with_rating = State()
+    waiting_for_menu_written_feedback = State()
+
+
+class NLPBotComponents:
+    def __init__(self):
+        self.kb = None
+        self.ml = None
+        self.nlp = None
+        self.initialized = False
+
+    async def initialize(self):
+        try:
+            logger.info("Инициализация NLP компонентов...")
+            self.kb = KnowledgeBase("support_bot/knowledge_base")
+            self.ml = IntentClassifier(self.kb)
+            if not self.ml.load_model():
+                logger.warning("ML модель не найдена. Используем rule-based режим")
+            self.nlp = SupportBotNLP(self.kb, self.ml)
+            self.initialized = True
+            logger.info("NLP компоненты успешно инициализированы")
+            logger.info(f"База знаний: {len(self.kb.intents_data)} примеров")
+        except Exception as e:
+            logger.error(f"Ошибка инициализации NLP: {e}", exc_info=True)
+            self.initialized = False
+
+
+nlp_components = NLPBotComponents()
+
+# Хранилища
+active_operator_dialogs = {}
+pending_requests = []
+active_requests = {}
+tester_roles = {}
+accepted_requests = {}
+pending_requests_archive = []
+
+def get_user_role(user_id: str) -> str:
+    if user_id in config('ADMIN_IDS', '').split(','):
+        return 'admin'
+    elif user_id in config('OPERATOR_IDS', '').split(','):
+        return 'operator'
+    elif user_id in config('TEST_IDS', '').split(','):
+        return tester_roles.get(user_id, 'user')
+    return 'user'
+
+
+def is_tester(user_id: str) -> bool:
+    return user_id in config('TEST_IDS', '').split(',')
+
+
+def is_admin(user_id: str) -> bool:
+    return user_id in config('ADMIN_IDS', '').split(',')
+
+
+def is_operator(user_id: str) -> bool:
+    return user_id in config('OPERATOR_IDS', '').split(',')
+
+
+def is_regular_user(user_id: str) -> bool:
+    role = get_user_role(user_id)
+    return role == 'user'
+
+
+# ============= КЛАВИАТУРЫ =============
+def get_main_keyboard(user_id: str = None) -> ReplyKeyboardMarkup:
+    user_id_str = str(user_id) if user_id else None
+
+    if is_tester(user_id_str):
+        current_role = get_user_role(user_id_str)
+        role_display = "👤 Пользователь" if current_role == 'user' else "👨‍💼 Оператор"
+        if current_role == 'admin':
+            keyboard = [
+                [KeyboardButton(text="❓ Задать вопрос")],
+                [KeyboardButton(text="📚 Частые вопросы")],
+                [KeyboardButton(text="ℹ️ Помощь")],
+                [KeyboardButton(text="📋 Очередь запросов")],
+                [KeyboardButton(text=f"🎭 Сменить роль ({role_display})")]
+            ]
+        else:
+            keyboard = [
+                [KeyboardButton(text="❓ Задать вопрос")],
+                [KeyboardButton(text="📚 Частые вопросы")],
+                [KeyboardButton(text="ℹ️ Помощь")],
+                [KeyboardButton(text="👨‍💼 Оператор"), KeyboardButton(text="📝 Оставить отзыв")],
+                [KeyboardButton(text=f"🎭 Сменить роль ({role_display})")]
+            ]
+    elif is_admin(user_id_str):
+        keyboard = [
+            [KeyboardButton(text="❓ Задать вопрос")],
+            [KeyboardButton(text="📚 Частые вопросы")],
+            [KeyboardButton(text="ℹ️ Помощь"), KeyboardButton(text="📊 Статистика")],
+            [KeyboardButton(text="📝 Просмотр отзывов"), KeyboardButton(text="🔄 Переобучить")]
+        ]
+    elif is_operator(user_id_str):
+        keyboard = [
+            [KeyboardButton(text="❓ Задать вопрос")],
+            [KeyboardButton(text="📚 Частые вопросы")],
+            [KeyboardButton(text="ℹ️ Помощь")],
+            [KeyboardButton(text="📋 Очередь запросов")]
+        ]
+    else:
+        keyboard = [
+            [KeyboardButton(text="❓ Задать вопрос")],
+            [KeyboardButton(text="📚 Частые вопросы")],
+            [KeyboardButton(text="ℹ️ Помощь")],
+            [KeyboardButton(text="👨‍💼 Оператор"), KeyboardButton(text="📝 Оставить отзыв")]
+        ]
+    return ReplyKeyboardMarkup(keyboard=keyboard, resize_keyboard=True, input_field_placeholder="Выберите действие...")
+
+
+def get_operator_keyboard(is_admin_user: bool = False) -> ReplyKeyboardMarkup:
+    keyboard = [[KeyboardButton(text="🔚 Завершить диалог")]]
+    return ReplyKeyboardMarkup(keyboard=keyboard, resize_keyboard=True)
+
+
+def get_cancel_operator_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text="❌ Отменить запрос", callback_data="cancel_operator_request")]])
+
+
+def get_role_switch_keyboard(current_role: str = 'user') -> InlineKeyboardMarkup:
+    buttons = [[
+        InlineKeyboardButton(text="✅ Пользователь" if current_role == 'user' else "👤 Пользователь",
+                             callback_data="switch_role_user"),
+        InlineKeyboardButton(text="✅ Оператор" if current_role == 'admin' else "👨‍💼 Оператор",
+                             callback_data="switch_role_admin")
+    ]]
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+def get_rating_keyboard() -> InlineKeyboardMarkup:
+    """Клавиатура для оценки в звездах"""
+    buttons = [
+        [
+            InlineKeyboardButton(text="⭐ 1", callback_data="rating_1"),
+            InlineKeyboardButton(text="⭐ 2", callback_data="rating_2"),
+            InlineKeyboardButton(text="⭐ 3", callback_data="rating_3"),
+            InlineKeyboardButton(text="⭐ 4", callback_data="rating_4"),
+            InlineKeyboardButton(text="⭐ 5", callback_data="rating_5")
+        ],
+        [
+            InlineKeyboardButton(text="❌ Пропустить оценку", callback_data="rating_skip")
+        ]
+    ]
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+def get_direct_rating_keyboard() -> InlineKeyboardMarkup:
+    """Клавиатура для оценки в звездах (для отзыва из главного меню)"""
+    buttons = [
+        [
+            InlineKeyboardButton(text="⭐ 1", callback_data="direct_rating_1"),
+            InlineKeyboardButton(text="⭐ 2", callback_data="direct_rating_2"),
+            InlineKeyboardButton(text="⭐ 3", callback_data="direct_rating_3"),
+            InlineKeyboardButton(text="⭐ 4", callback_data="direct_rating_4"),
+            InlineKeyboardButton(text="⭐ 5", callback_data="direct_rating_5")
+        ],
+        [
+            InlineKeyboardButton(text="✏️ Только отзыв", callback_data="direct_only_feedback"),
+            InlineKeyboardButton(text="❌ Пропустить", callback_data="direct_rating_skip")
+        ]
+    ]
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+def get_direct_rating_options_keyboard() -> InlineKeyboardMarkup:
+    """Клавиатура выбора действия после положительной оценки (для отзыва из главного меню)"""
+    buttons = [
+        [
+            InlineKeyboardButton(text="✏️ Оставить письменный отзыв", callback_data="direct_write_feedback"),
+            InlineKeyboardButton(text="🏠 В главное меню", callback_data="direct_to_main")
+        ]
+    ]
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+def get_rating_options_keyboard() -> InlineKeyboardMarkup:
+    """Клавиатура выбора действия после положительной оценки"""
+    buttons = [
+        [
+            InlineKeyboardButton(text="✏️ Оставить письменный отзыв", callback_data="rating_write_feedback"),
+            InlineKeyboardButton(text="🏠 В главное меню", callback_data="rating_to_main")
+        ]
+    ]
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+def get_negative_rating_keyboard() -> InlineKeyboardMarkup:
+    """Клавиатура для негативной оценки"""
+    buttons = [
+        [
+            InlineKeyboardButton(text="💬 Продолжить диалог", callback_data="rating_continue_dialog"),
+            InlineKeyboardButton(text="👨‍💼 Вызвать оператора", callback_data="rating_call_operator")
+        ],
+        [
+            InlineKeyboardButton(text="📝 Оставить отзыв", callback_data="rating_write_feedback"),
+            InlineKeyboardButton(text="🏠 В главное меню", callback_data="rating_to_main")
+        ]
+    ]
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+def get_feedback_keyboard(user_id: str) -> InlineKeyboardMarkup:
+    """Клавиатура для обратной связи"""
+    if is_regular_user(user_id):
+        buttons = [
+            [InlineKeyboardButton(text="👍 Помогло", callback_data="feedback_yes"),
+             InlineKeyboardButton(text="👎 Не помогло", callback_data="feedback_no")]
+        ]
+    else:
+        buttons = [
+            [InlineKeyboardButton(text="👍 Помогло", callback_data="feedback_yes"),
+             InlineKeyboardButton(text="👎 Не помогло", callback_data="feedback_no")],
+            [InlineKeyboardButton(text="✏️ Исправить интент", callback_data="feedback_correct")]
+        ]
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+def get_confirm_end_dialog_keyboard() -> InlineKeyboardMarkup:
+    buttons = [[
+        InlineKeyboardButton(text="✅ Да, завершить", callback_data="confirm_end_dialog"),
+        InlineKeyboardButton(text="❌ Нет, продолжить", callback_data="cancel_end_dialog")
+    ]]
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+# ============= ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ =============
+
+async def save_user_bot_message(user_id: int, text: str):
+    if db and db.pool:
+        try:
+            await db.save_bot_message(user_id, text, 'user')
+            logger.info(f"Сообщение пользователя {user_id} сохранено в БД")
+        except Exception as e:
+            logger.error(f"Ошибка сохранения сообщения пользователя в БД: {e}")
+
+
+async def save_bot_response_message(user_id: int, text: str, intent: str = None, confidence: float = None):
+    if db and db.pool:
+        try:
+            await db.save_bot_message(user_id, text, 'bot', intent, confidence)
+            logger.info(f"Ответ бота для пользователя {user_id} сохранен в БД")
+        except Exception as e:
+            logger.error(f"Ошибка сохранения ответа бота в БД: {e}")
+
+
+async def save_user_operator_message(conversation_id: int, user_telegram_id: int, text: str):
+    if db and db.pool:
+        try:
+            await db.save_operator_message(conversation_id, user_telegram_id, text, 'user')
+            logger.info(f"Сообщение пользователя {user_telegram_id} оператору сохранено в БД")
+        except Exception as e:
+            logger.error(f"Ошибка сохранения сообщения пользователя оператору в БД: {e}")
+
+
+async def save_operator_response_message(conversation_id: int, operator_telegram_id: int, text: str):
+    if db and db.pool:
+        try:
+            await db.save_operator_message(conversation_id, operator_telegram_id, text, 'operator')
+            logger.info(f"Ответ оператора {operator_telegram_id} сохранен в БД")
+        except Exception as e:
+            logger.error(f"Ошибка сохранения ответа оператора в БД: {e}")
+
+
+async def close_bot_dialog(user_id: int):
+    if db and db.pool:
+        await db.close_bot_conversation(user_id)
+        logger.info(f"Диалог с ботом для пользователя {user_id} закрыт")
+
+
+async def perform_end_operator_dialog(user_id: int, state: FSMContext = None):
+    """Выполнить завершение диалога с оператором"""
+    if user_id not in active_operator_dialogs:
+        return False, "Нет активного диалога"
+
+    # Определяем, кто есть кто
+    if is_admin(str(user_id)) or is_operator(str(user_id)):
+        # Завершил оператор
+        operator_id = user_id
+        user_id_regular = active_operator_dialogs[operator_id]
+    else:
+        # Завершил пользователь
+        user_id_regular = user_id
+        operator_id = active_operator_dialogs[user_id_regular]
+
+    # Удаляем из памяти
+    del active_operator_dialogs[operator_id]
+    del active_operator_dialogs[user_id_regular]
+
+    # Удаляем из принятых запросов
+    if user_id_regular in accepted_requests:
+        del accepted_requests[user_id_regular]
+
+    # Получаем ID диалога для сохранения отзыва
+    operator_conv_id = None
+    if db and db.pool:
+        conv = await db.get_active_operator_conversation(user_id_regular)
+        if conv:
+            operator_conv_id = conv['id']
+        await db.close_operator_conversation(user_id_regular)
+
+    # Сбрасываем состояние пользователя
+    user_context = dp.fsm.get_context(bot=bot, user_id=user_id_regular, chat_id=user_id_regular)
+    await user_context.set_state(SupportStates.waiting_for_question)
+
+    # Сбрасываем состояние оператора
+    operator_context = dp.fsm.get_context(bot=bot, user_id=operator_id, chat_id=operator_id)
+    await operator_context.set_state(SupportStates.waiting_for_question)
+
+    # Уведомляем оператора
+    await bot.send_message(
+        operator_id,
+        "🔚 Диалог с пользователем завершен",
+        reply_markup=get_main_keyboard(str(operator_id))
+    )
+
+    # Уведомляем пользователя
+    await bot.send_message(
+        user_id_regular,
+        "🔚 Диалог с оператором завершен. Спасибо за обращение!"
+    )
+
+    # Запрашиваем оценку оператора у пользователя
+    await ask_operator_rating(user_id_regular, operator_conv_id, user_context)
+
+    # Проверяем, есть ли другие запросы в очереди и уведомляем оператора
+    if pending_requests and operator_id in [int(op_id) for op_id in config('OPERATOR_IDS', '').split(',') if op_id]:
+        await bot.send_message(
+            operator_id,
+            f"📋 **В очереди есть {len(pending_requests)} запросов!**\n\n"
+            f"Нажмите '👨‍💼 Оператор' в главном меню, чтобы принять новый запрос.",
+            parse_mode="Markdown"
+        )
+
+    logger.info(f"Диалог с оператором завершен между {user_id_regular} и {operator_id}")
+    return True, "Диалог завершен"
+
+
+@dp.message(lambda message: message.text == "📋 Очередь запросов")
+async def show_operator_queue(message: types.Message, state: FSMContext):
+    """Показать очередь запросов для оператора с возможностью принятия"""
+    user_id = message.from_user.id
+    user_id_str = str(user_id)
+
+    # Проверяем, имеет ли пользователь право просматривать очередь
+    can_accept = is_operator(user_id_str) or (is_tester(user_id_str) and tester_roles.get(user_id_str) == 'admin')
+
+    if not can_accept:
+        await message.answer("❌ У вас нет прав для просмотра очереди запросов.")
+        return
+
+    # Проверяем, не в диалоге ли уже оператор
+    if user_id in active_operator_dialogs:
+        await message.answer("⚠️ Вы уже в диалоге с пользователем. Сначала завершите текущий диалог.")
+        return
+
+    if not pending_requests:
+        await message.answer("📋 В очереди нет запросов.\n\nКогда пользователь нажмет 'Оператор', он появится здесь.",
+                             reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                                 [InlineKeyboardButton(text="🔄 Обновить", callback_data="queue_refresh")],
+                                 [InlineKeyboardButton(text="🏠 В главное меню", callback_data="queue_to_main")]
+                             ]))
+        return
+
+    queue_text = "📋 **Очередь запросов:**\n\n"
+    queue_text += f"Всего в очереди: {len(pending_requests)}\n\n"
+    queue_text += "Нажмите на пользователя, чтобы принять запрос:\n\n"
+
+    await message.answer(queue_text, parse_mode="Markdown",
+                         reply_markup=get_queue_keyboard(pending_requests))
+
+@dp.message(Command('queue'))
+async def cmd_queue(message: types.Message):
+    """Показать очередь запросов (только для операторов)"""
+    user_id = message.from_user.id
+    if not (is_operator(str(user_id)) or (is_tester(str(user_id)) and tester_roles.get(str(user_id)) == 'admin')):
+        await message.answer("❌ У вас нет прав для этой команды")
+        return
+
+    if not pending_requests:
+        await message.answer("📋 Очередь запросов пуста.")
+        return
+
+    queue_text = "📋 **Очередь запросов:**\n\n"
+    for i, req in enumerate(pending_requests, 1):
+        queue_text += f"{i}. 👤 {req['user_name']} (ID: {req['user_id']})\n"
+        queue_text += f"   ⏰ Время: {req['timestamp']}\n\n"
+
+    await message.answer(queue_text, parse_mode="Markdown")
+
+
+def get_queue_keyboard(requests: list) -> InlineKeyboardMarkup:
+    """Создать инлайн-клавиатуру для очереди запросов"""
+    keyboard = []
+
+    for req in requests:
+        # Обрезаем имя, если слишком длинное
+        user_name = req['user_name'][:30] + "..." if len(req['user_name']) > 30 else req['user_name']
+        button_text = f"👤 {user_name} | ⏰ {req['timestamp']}"
+        callback_data = f"queue_accept_{req['user_id']}_{req['request_id']}"
+        keyboard.append([InlineKeyboardButton(text=button_text, callback_data=callback_data)])
+
+    keyboard.append([InlineKeyboardButton(text="🔄 Обновить очередь", callback_data="queue_refresh")])
+    keyboard.append([InlineKeyboardButton(text="🏠 В главное меню", callback_data="queue_to_main")])
+
+    return InlineKeyboardMarkup(inline_keyboard=keyboard)
+
+
+@dp.callback_query(lambda c: c.data and c.data.startswith('queue_accept_'))
+async def queue_accept_request(callback: types.CallbackQuery, state: FSMContext):
+    """Принять запрос из очереди"""
+    parts = callback.data.split('_')
+    operator_id = callback.from_user.id
+    user_id = int(parts[2])
+    request_id = parts[3] if len(parts) > 3 else None
+
+    # Проверяем, может ли пользователь принимать запросы
+    can_accept = is_operator(str(operator_id)) or (
+                is_tester(str(operator_id)) and tester_roles.get(str(operator_id)) == 'admin')
+
+    if not can_accept:
+        await callback.answer("❌ У вас нет прав для принятия запросов", show_alert=True)
+        return
+
+    # Проверяем, не в диалоге ли уже оператор
+    if operator_id in active_operator_dialogs:
+        await callback.answer("❌ Вы уже в диалоге с пользователем", show_alert=True)
+        await callback.message.edit_text("⚠️ Вы уже в диалоге. Сначала завершите текущий диалог.")
+        return
+
+    # Проверяем, не принял ли уже кто-то этот запрос
+    if user_id in accepted_requests:
+        await callback.answer("❌ Запрос уже принят другим оператором", show_alert=True)
+        await refresh_queue_display(callback.message, operator_id)
+        return
+
+    # Проверяем, существует ли запрос
+    request_exists = False
+    for req in pending_requests:
+        if req['user_id'] == user_id:
+            request_exists = True
+            if request_id and req.get('request_id') != request_id:
+                await callback.answer("❌ Запрос устарел", show_alert=True)
+                await refresh_queue_display(callback.message, operator_id)
+                return
+            break
+
+    if not request_exists:
+        await callback.answer("❌ Запрос больше не существует", show_alert=True)
+        await refresh_queue_display(callback.message, operator_id)
+        return
+
+    if user_id not in active_requests:
+        await callback.answer("❌ Запрос был отменен", show_alert=True)
+        await refresh_queue_display(callback.message, operator_id)
+        return
+
+    if user_id in active_operator_dialogs:
+        await callback.answer("❌ Пользователь уже занят другим оператором", show_alert=True)
+        await refresh_queue_display(callback.message, operator_id)
+        return
+
+    # Отмечаем, что запрос принят
+    accepted_requests[user_id] = operator_id
+
+    # Удаляем из очереди и активных запросов
+    for req in pending_requests[:]:
+        if req['user_id'] == user_id:
+            pending_requests.remove(req)
+            break
+    if user_id in active_requests:
+        del active_requests[user_id]
+
+    if db and db.pool:
+        try:
+            conv = await db.get_or_create_operator_conversation(user_id)
+            logger.info(f"Используется операторский диалог #{conv['id']} для пользователя {user_id}")
+            await db.assign_operator(user_id, operator_id)
+        except Exception as e:
+            logger.error(f"Ошибка создания/обновления диалога в БД: {e}")
+
+    active_operator_dialogs[operator_id] = user_id
+    active_operator_dialogs[user_id] = operator_id
+
+    # Получаем имя пользователя
+    user_name = ""
+    for req in pending_requests_archive:
+        if req['user_id'] == user_id:
+            user_name = req['user_name']
+            break
+
+    await callback.message.delete()
+
+    # Отправляем сообщение оператору
+    await bot.send_message(operator_id,
+                           f"👨‍💼 **Вы подключились к диалогу с {user_name}!**\n\n"
+                           "Просто напишите ответ, и он будет отправлен пользователю.\n"
+                           "Для завершения диалога нажмите 'Завершить диалог'.",
+                           reply_markup=get_operator_keyboard())
+
+    await state.set_state(SupportStates.admin_replying)
+    await state.update_data(current_user=user_id)
+
+    # Отправляем сообщение пользователю
+    await bot.send_message(user_id,
+                           "👨‍💼 **Оператор подключился!**\n\n"
+                           "Для завершения диалога нажмите 'Завершить диалог'.",
+                           reply_markup=get_operator_keyboard())
+
+    user_context = dp.fsm.get_context(bot=bot, user_id=user_id, chat_id=user_id)
+    await user_context.set_state(SupportStates.waiting_for_operator)
+
+    user_data = await state.get_data()
+    pending_msgs = user_data.get('pending_messages', [])
+    if pending_msgs:
+        for pm in pending_msgs:
+            await bot.send_message(operator_id, f"📨 **Сохраненное сообщение от пользователя:**\n\n{pm['text']}")
+        await state.update_data(pending_messages=[])
+
+    await callback.answer("✅ Вы подключились к диалогу")
+
+
+@dp.callback_query(lambda c: c.data == "queue_refresh")
+async def queue_refresh(callback: types.CallbackQuery):
+    """Обновить отображение очереди"""
+    user_id = callback.from_user.id
+
+    # Проверяем права
+    can_accept = is_operator(str(user_id)) or (is_tester(str(user_id)) and tester_roles.get(str(user_id)) == 'admin')
+    if not can_accept:
+        await callback.answer("❌ У вас нет прав", show_alert=True)
+        return
+
+    await refresh_queue_display(callback.message, user_id)
+    await callback.answer("🔄 Очередь обновлена")
+
+
+@dp.callback_query(lambda c: c.data == "queue_to_main")
+async def queue_to_main(callback: types.CallbackQuery, state: FSMContext):
+    """Вернуться в главное меню из очереди"""
+    user_id = callback.from_user.id
+
+    await callback.message.delete()
+    await callback.message.answer(
+        "Главное меню",
+        reply_markup=get_main_keyboard(str(user_id))
+    )
+    await state.set_state(SupportStates.waiting_for_question)
+    await callback.answer()
+
+
+async def refresh_queue_display(message, operator_id: int):
+    """Обновить отображение очереди"""
+    if not pending_requests:
+        await message.edit_text(
+            "📋 В очереди нет запросов.\n\nКогда пользователь нажмет 'Оператор', он появится здесь.",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="🔄 Обновить", callback_data="queue_refresh")],
+                [InlineKeyboardButton(text="🏠 В главное меню", callback_data="queue_to_main")]
+            ])
+        )
+        return
+
+    queue_text = "📋 **Очередь запросов:**\n\n"
+    queue_text += f"Всего в очереди: {len(pending_requests)}\n\n"
+    queue_text += "Нажмите на пользователя, чтобы принять запрос:\n\n"
+
+    await message.edit_text(queue_text, parse_mode="Markdown",
+                            reply_markup=get_queue_keyboard(pending_requests))
+
+async def broadcast_request_to_free_operators(user_id: int, user_name: str, username: str, request_id: str):
+    """Отправить запрос только операторам (не администраторам)"""
+    operator_ids = config('OPERATOR_IDS', '').split(',')
+    test_ids = config('TEST_IDS', '').split(',')
+    sent = 0
+
+    free_operators = []
+
+    # Только операторы (НЕ администраторы)
+    for operator_id in operator_ids:
+        if operator_id and int(operator_id) not in active_operator_dialogs:
+            free_operators.append(int(operator_id))
+
+    # Тестировщики в роли оператора
+    for test_id in test_ids:
+        if test_id and tester_roles.get(test_id) == 'admin' and int(test_id) not in active_operator_dialogs:
+            free_operators.append(int(test_id))
+
+    keyboard = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="✅ Принять запрос", callback_data=f"accept_request_{user_id}_{request_id}")]])
+
+    for op_id in free_operators:
+        try:
+            await bot.send_message(op_id,
+                                   f"🚨 **Новый запрос оператора!**\n\n"
+                                   f"👤 Пользователь: {user_name}\n"
+                                   f"🆔 ID: {user_id}\n"
+                                   f"📱 Username: @{username}\n"
+                                   f"⏰ Время: {datetime.now().strftime('%H:%M:%S')}",
+                                   reply_markup=keyboard, parse_mode="Markdown")
+            sent += 1
+        except Exception as e:
+            logger.error(f"Не удалось уведомить оператора {op_id}: {e}")
+
+    return sent
+
+
+async def ask_operator_rating(user_id: int, conversation_id: int, state: FSMContext):
+    """Запросить оценку после завершения диалога с оператором"""
+    await bot.send_message(
+        user_id,
+        "👨‍💼 Диалог с оператором завершен.\n\n"
+        "Пожалуйста, оцените качество работы оператора по шкале от 1 до 5:",
+        reply_markup=get_operator_rating_keyboard()
+    )
+    await state.set_state(SupportStates.waiting_for_operator_rating)
+    await state.update_data(operator_conversation_id=conversation_id)
+
+
+def get_operator_rating_keyboard() -> InlineKeyboardMarkup:
+    """Клавиатура для оценки оператора"""
+    buttons = [
+        [
+            InlineKeyboardButton(text="⭐ 1", callback_data="operator_rating_1"),
+            InlineKeyboardButton(text="⭐ 2", callback_data="operator_rating_2"),
+            InlineKeyboardButton(text="⭐ 3", callback_data="operator_rating_3"),
+            InlineKeyboardButton(text="⭐ 4", callback_data="operator_rating_4"),
+            InlineKeyboardButton(text="⭐ 5", callback_data="operator_rating_5")
+        ],
+        [
+            InlineKeyboardButton(text="❌ Пропустить оценку", callback_data="operator_rating_skip")
+        ]
+    ]
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+def get_operator_feedback_options_keyboard() -> InlineKeyboardMarkup:
+    """Клавиатура выбора после оценки оператора"""
+    buttons = [
+        [
+            InlineKeyboardButton(text="✏️ Оставить письменный отзыв", callback_data="operator_write_feedback"),
+            InlineKeyboardButton(text="🏠 В главное меню", callback_data="operator_to_main")
+        ]
+    ]
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+# ============= ОБРАБОТЧИКИ КОМАНД =============
+@dp.message(Command('start'))
+async def cmd_start(message: types.Message, state: FSMContext):
+    user = message.from_user
+    user_id = str(user.id)
+    logger.info(f"Пользователь {user_id} ({user.full_name}) запустил бота")
+
+    if db and db.pool:
+        await db.get_or_create_user(user.id, user.username, user.first_name, user.last_name)
+
+    if is_tester(user_id) and user_id not in tester_roles:
+        tester_roles[user_id] = 'user'
+
+    role = get_user_role(user_id)
+
+    if role == 'admin':
+        welcome = f"👋 Здравствуйте, {user.first_name} (Администратор)!\n\nДоступны функции управления и просмотра отзывов."
+    elif role == 'operator':
+        welcome = f"👋 Здравствуйте, {user.first_name} (Оператор)!\n\nДоступны функции просмотра отзывов и приема запросов."
+    elif is_tester(user_id):
+        current = "оператора" if tester_roles.get(user_id) == 'admin' else "пользователя"
+        welcome = f"👋 Здравствуйте, {user.first_name} (Тестировщик)!\n\nТекущая роль: {current}\n\nИспользуйте кнопку 'Сменить роль' для смены режима."
+    else:
+        welcome = f"👋 Здравствуйте, {user.first_name}!\n\nЯ бот поддержки компьютерного клуба.\n\nНажмите 'Задать вопрос' и опишите свою проблему или найдите интересующий вас вопрос среди часто задаваемых вопросов!"
+
+    await message.answer(welcome, reply_markup=get_main_keyboard(user_id))
+    await state.set_state(SupportStates.waiting_for_question)
+
+
+@dp.message(Command('help'))
+async def cmd_help(message: types.Message):
+    help_text = (
+        "ℹ️ **Справка**\n\n/start - Перезапустить\n/help - Помощь\n/stats - Статистика\n/end - Завершить диалог\n\n"
+        "**Как задать вопрос:**\n1. Нажмите 'Задать вопрос'\n2. Опишите проблему\n3. Получите ответ\n4. Оцените качество")
+    await message.answer(help_text, parse_mode="Markdown")
+
+
+@dp.message(Command('stats'))
+async def cmd_stats(message: types.Message):
+    if not nlp_components.initialized:
+        await message.answer("❌ Бот еще не инициализирован.")
+        return
+
+    kb_stats = nlp_components.kb.get_statistics()
+    stats_text = (f"📊 **Статистика бота**\n\n📚 **База знаний:**\n• Всего примеров: {kb_stats['total_examples']}\n\n"
+                  f"📈 **Распределение по интентам:**\n")
+    for intent, count in kb_stats['intents_distribution'].items():
+        names = {'password_reset': 'Сброс пароля', 'payment_issue': 'Проблемы с оплатой', 'greeting': 'Приветствия',
+                 'technical_issue': 'Технические проблемы'}
+        stats_text += f"• {names.get(intent, intent)}: {count}\n"
+
+    if nlp_components.ml.is_trained:
+        stats_text += f"\n🎯 **Точность модели:** {nlp_components.kb.metadata.get('accuracy', 0):.2%}"
+
+    stats_text += f"\n💬 **Активных диалогов с оператором:** {len(active_operator_dialogs) // 2}"
+
+    if db and db.pool:
+        db_stats = await db.get_bot_stats()
+        stats_text += f"\n\n🗄️ **База данных:**"
+        stats_text += f"\n• Операторских диалогов: {db_stats.get('total_operator_conversations', 0)} (активных: {db_stats.get('active_operator_conversations', 0)})"
+        stats_text += f"\n• Диалогов с ботом: {db_stats.get('total_bot_conversations', 0)} (активных: {db_stats.get('active_bot_conversations', 0)})"
+        stats_text += f"\n• Сообщений с оператором: {db_stats.get('total_operator_messages', 0)}"
+        stats_text += f"\n• Сообщений с ботом: {db_stats.get('total_bot_messages', 0)}"
+        stats_text += f"\n• Всего отзывов: {db_stats.get('total_feedbacks', 0)}"
+        avg_rating = db_stats.get('avg_rating', 0)
+        if avg_rating:
+            stats_text += f"\n• Средний рейтинг: {avg_rating:.1f}⭐"
+
+    await message.answer(stats_text, parse_mode="Markdown")
+
+
+@dp.message(Command('end'))
+async def cmd_end(message: types.Message):
+    user_id = message.from_user.id
+    if user_id in active_operator_dialogs:
+        await message.answer("⚠️ Вы уверены, что хотите завершить диалог с оператором?",
+                             reply_markup=get_confirm_end_dialog_keyboard())
+    else:
+        await message.answer("❌ У вас нет активного диалога с оператором.")
+
+
+@dp.message(lambda message: message.text == "❓ Задать вопрос")
+async def ask_question(message: types.Message, state: FSMContext):
+    await message.answer("📝 Опишите вашу проблему подробно.\nЯ постараюсь помочь вам как можно быстрее!",
+                         reply_markup=ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text="◀️ В главное меню")]],
+                                                          resize_keyboard=True))
+    await state.set_state(SupportStates.waiting_for_question)
+
+
+@dp.message(lambda message: message.text == "ℹ️ Помощь")
+async def show_help_button(message: types.Message):
+    await cmd_help(message)
+
+
+@dp.message(lambda message: message.text == "📊 Статистика")
+async def show_stats_button(message: types.Message):
+    await cmd_stats(message)
+
+
+def get_knowledge_menu_keyboard(nodes: list, show_back: bool = False, current_path: str = "") -> InlineKeyboardMarkup:
+    """Создание клавиатуры для иерархического меню знаний"""
+    keyboard = []
+
+    if current_path and current_path != "📚 Частые вопросы":
+        keyboard.append([
+            InlineKeyboardButton(text=f"📍 {current_path}", callback_data="dummy")
+        ])
+
+    for node in nodes:
+        if node.node_type == MenuNodeType.CATEGORY:
+            emoji = "📁"
+        elif node.node_type == MenuNodeType.SUB_CATEGORY:
+            emoji = "📄"
+        else:
+            emoji = "❓"
+
+        callback_data = f"menu_node_{node.id}"
+        keyboard.append([InlineKeyboardButton(text=f"{emoji} {node.title}", callback_data=callback_data)])
+
+    nav_buttons = []
+    if show_back:
+        nav_buttons.append(InlineKeyboardButton(text="◀️ Назад", callback_data="menu_back"))
+    nav_buttons.append(InlineKeyboardButton(text="🏠 Выйти из меню", callback_data="menu_exit"))
+    keyboard.append(nav_buttons)
+
+    return InlineKeyboardMarkup(inline_keyboard=keyboard)
+
+
+def get_detailed_feedback_keyboard(user_id: str) -> InlineKeyboardMarkup:
+    """Расширенная клавиатура обратной связи для меню"""
+    buttons = [
+        [
+            InlineKeyboardButton(text="👍 Помогло", callback_data="menu_feedback_yes"),
+            InlineKeyboardButton(text="👎 Не помогло", callback_data="menu_feedback_no")
+        ],
+        [
+            InlineKeyboardButton(text="📖 Показать похожие вопросы", callback_data="menu_feedback_similar"),
+            InlineKeyboardButton(text="👨‍💼 Вызвать оператора", callback_data="menu_feedback_operator")
+        ],
+        [
+            InlineKeyboardButton(text="📝 Оставить отзыв", callback_data="menu_feedback_write"),
+            InlineKeyboardButton(text="🏠 В главное меню", callback_data="menu_feedback_main")
+        ]
+    ]
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+async def show_question_from_menu(user_id: int, node: MenuNode, state: FSMContext,
+                                  callback: types.CallbackQuery = None):
+    """Показать ответ на вопрос из меню знаний"""
+
+    if node.custom_response:
+        response = node.custom_response
+        intent = None
+    elif node.intent and nlp_components.initialized:
+        # Используем NLP для получения ответа с принудительным интентом
+        result = nlp_components.nlp.process(str(user_id), node.title, forced_intent=node.intent)
+        response = result['response']
+        intent = node.intent
+
+        if db and db.pool:
+            await db.save_bot_message(user_id, node.title, 'user', 'menu_question', 1.0)
+            await db.save_bot_message(user_id, response, 'bot', intent, 1.0)
+    else:
+        response = "❌ Ответ на этот вопрос временно недоступен. Пожалуйста, обратитесь к оператору, нажав кнопку '👨‍💼 Оператор' в главном меню."
+        intent = None
+
+    full_response = f"**{node.title}**\n\n{response}"
+
+    # Сохраняем в контекст правильные переменные
+    await state.update_data(
+        last_menu_question_id=node.id,
+        last_menu_question_title=node.title,
+        last_menu_intent=node.intent
+    )
+
+    if callback:
+        try:
+            await callback.message.delete()
+        except:
+            pass
+        await bot.send_message(
+            user_id, full_response, parse_mode="Markdown",
+            reply_markup=get_detailed_feedback_keyboard(str(user_id))
+        )
+        await callback.answer()
+    else:
+        await bot.send_message(
+            user_id, full_response, parse_mode="Markdown",
+            reply_markup=get_detailed_feedback_keyboard(str(user_id))
+        )
+
+
+# ============= ОБРАБОТЧИКИ МЕНЮ ЗНАНИЙ =============
+
+@dp.message(lambda message: message.text == "📚 Частые вопросы")
+async def show_knowledge_base(message: types.Message, state: FSMContext):
+    """Показать иерархическое меню базы знаний"""
+    user_id = message.from_user.id
+    knowledge_menu.start_navigation(user_id)
+    root_nodes = knowledge_menu.get_root_menu()
+
+    if not root_nodes:
+        await message.answer("📚 База знаний временно недоступна. Пожалуйста, попробуйте позже.")
+        return
+
+    await message.answer(
+        "📚 **База знаний**\n\nВыберите интересующую вас тему из списка ниже:",
+        parse_mode="Markdown",
+        reply_markup=get_knowledge_menu_keyboard(root_nodes, show_back=False)
+    )
+
+
+@dp.callback_query(lambda c: c.data and c.data.startswith('menu_node_'))
+async def handle_menu_node(callback: types.CallbackQuery, state: FSMContext):
+    user_id = callback.from_user.id
+    node_id = callback.data.replace('menu_node_', '')
+
+    target_node, is_question = knowledge_menu.navigate_to(user_id, node_id)
+
+    if not target_node:
+        await callback.answer("❌ Узел не найден", show_alert=True)
+        return
+
+    if is_question:
+        await show_question_from_menu(user_id, target_node, state, callback=callback)
+        return
+
+    current_nodes = knowledge_menu.get_current_nodes(user_id)
+    breadcrumb = knowledge_menu.get_breadcrumb(user_id)
+    show_back = not knowledge_menu.is_at_root(user_id)
+    depth = knowledge_menu.get_node_depth(user_id)
+
+    message_text = f"📚 **{target_node.title}**\n\nВыберите подкатегорию:" if depth == 1 else f"📚 {breadcrumb}\n\nВыберите вопрос:"
+
+    await callback.message.edit_text(
+        message_text, parse_mode="Markdown",
+        reply_markup=get_knowledge_menu_keyboard(current_nodes, show_back, breadcrumb if depth > 1 else "")
+    )
+    await callback.answer()
+
+
+@dp.callback_query(lambda c: c.data == "menu_back")
+async def handle_menu_back(callback: types.CallbackQuery, state: FSMContext):
+    user_id = callback.from_user.id
+    knowledge_menu.go_back(user_id)
+
+    if knowledge_menu.is_at_root(user_id):
+        root_nodes = knowledge_menu.get_root_menu()
+        await callback.message.edit_text(
+            "📚 **База знаний**\n\nВыберите тему:",
+            parse_mode="Markdown",
+            reply_markup=get_knowledge_menu_keyboard(root_nodes, show_back=False)
+        )
+    else:
+        current_nodes = knowledge_menu.get_current_nodes(user_id)
+        breadcrumb = knowledge_menu.get_breadcrumb(user_id)
+        await callback.message.edit_text(
+            f"📚 {breadcrumb}\n\nВыберите вопрос:",
+            parse_mode="Markdown",
+            reply_markup=get_knowledge_menu_keyboard(current_nodes, show_back=True, current_path=breadcrumb)
+        )
+    await callback.answer()
+
+
+@dp.callback_query(lambda c: c.data == "menu_exit")
+async def handle_menu_exit(callback: types.CallbackQuery, state: FSMContext):
+    user_id = callback.from_user.id
+    knowledge_menu.reset_navigation(user_id)
+    await close_bot_dialog(user_id)
+    await callback.message.delete()
+    await callback.message.answer("Главное меню", reply_markup=get_main_keyboard(str(user_id)))
+    await state.set_state(SupportStates.waiting_for_question)
+    await callback.answer()
+
+
+@dp.callback_query(lambda c: c.data == "dummy")
+async def handle_dummy(callback: types.CallbackQuery):
+    await callback.answer()
+
+
+# ============= ОБРАТНАЯ СВЯЗЬ ДЛЯ МЕНЮ ЗНАНИЙ =============
+
+@dp.callback_query(lambda c: c.data == "menu_feedback_yes")
+async def menu_feedback_yes(callback: types.CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    # Используем правильное название переменной
+    last_menu_title = data.get('last_menu_question_title', '')
+
+    bot_conv_id = None
+    if db and db.pool:
+        bot_conv_id = await db.get_active_bot_conversation_id(callback.from_user.id)
+
+    await state.update_data(
+        helped_text="Помогло",
+        bot_conversation_id=bot_conv_id,
+        rating=None,
+        last_menu_title=last_menu_title,  # Сохраняем в правильную переменную
+        from_menu=True
+    )
+
+    await callback.message.edit_text(
+        "👍 Спасибо за оценку!\n\nПожалуйста, оцените качество ответа по шкале от 1 до 5:",
+        reply_markup=get_rating_keyboard()
+    )
+    await state.set_state(SupportStates.waiting_for_rating)
+    await callback.answer()
+
+
+@dp.callback_query(lambda c: c.data == "menu_feedback_no")
+async def menu_feedback_no(callback: types.CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    # Используем правильное название переменной
+    last_menu_title = data.get('last_menu_question_title', '')
+
+    bot_conv_id = None
+    if db and db.pool:
+        bot_conv_id = await db.get_active_bot_conversation_id(callback.from_user.id)
+
+    await state.update_data(
+        helped_text="Не помогло",
+        bot_conversation_id=bot_conv_id,
+        rating=None,
+        last_menu_title=last_menu_title,  # Сохраняем в правильную переменную
+        from_menu=True
+    )
+
+    await callback.message.edit_text(
+        "👎 Жаль, что ответ не помог.\n\nПожалуйста, оцените качество ответа по шкале от 1 до 5:",
+        reply_markup=get_rating_keyboard()
+    )
+    await state.set_state(SupportStates.waiting_for_rating)
+    await callback.answer()
+
+
+def get_menu_rating_keyboard() -> InlineKeyboardMarkup:
+    """Клавиатура для оценки ответа из меню (с пометкой, что это из меню)"""
+    buttons = [
+        [
+            InlineKeyboardButton(text="⭐ 1", callback_data="menu_rating_1"),
+            InlineKeyboardButton(text="⭐ 2", callback_data="menu_rating_2"),
+            InlineKeyboardButton(text="⭐ 3", callback_data="menu_rating_3"),
+            InlineKeyboardButton(text="⭐ 4", callback_data="menu_rating_4"),
+            InlineKeyboardButton(text="⭐ 5", callback_data="menu_rating_5")
+        ],
+        [
+            InlineKeyboardButton(text="❌ Пропустить оценку", callback_data="menu_rating_skip")
+        ]
+    ]
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+@dp.callback_query(lambda c: c.data == "menu_feedback_similar")
+async def menu_feedback_similar(callback: types.CallbackQuery, state: FSMContext):
+    """Показать похожие вопросы из той же категории"""
+    user_id = callback.from_user.id
+    data = await state.get_data()
+    last_question_id = data.get('last_menu_question')
+
+    if last_question_id:
+        # Находим родительскую категорию
+        current_node = knowledge_menu.get_node(last_question_id)
+        if current_node and current_node.parent_id:
+            parent_node = knowledge_menu.get_node(current_node.parent_id)
+            if parent_node:
+                # Показываем другие вопросы из этой же категории
+                siblings = [child for child in parent_node.children if child.id != last_question_id]
+                if siblings:
+                    # Возвращаемся в меню с этим родителем
+                    knowledge_menu.current_path[user_id] = [parent_node.parent_id] if parent_node.parent_id else []
+                    if parent_node.parent_id:
+                        knowledge_menu.current_path[user_id].append(parent_node.id)
+
+                    await callback.message.edit_text(
+                        f"📚 {knowledge_menu.get_breadcrumb(user_id)}\n\n"
+                        f"Другие вопросы по теме '{parent_node.title}':",
+                        parse_mode="Markdown",
+                        reply_markup=get_knowledge_menu_keyboard(siblings, show_back=True)
+                    )
+                    await callback.answer()
+                    return
+
+    # Если не нашли похожие, показываем текущую категорию
+    await handle_menu_back(callback, state)
+
+
+@dp.callback_query(lambda c: c.data.startswith('menu_rating_') and c.data.split('_')[2].isdigit())
+async def handle_menu_rating(callback: types.CallbackQuery, state: FSMContext):
+    """Обработка оценки ответа из меню"""
+    rating_value = int(callback.data.split('_')[2])
+    data = await state.get_data()
+    helped = data.get('menu_helped', True)
+    question_title = data.get('menu_question_title', '')
+    bot_conv_id = data.get('menu_bot_conv_id')
+
+    # Сохраняем оценку в состояние
+    await state.update_data(
+        menu_rating=rating_value,
+        menu_rating_given=True
+    )
+
+    if helped:
+        # Положительный сценарий
+        await callback.message.edit_text(
+            f"✅ Спасибо за оценку {rating_value}⭐!\n\n"
+            "Хотите оставить развернутый отзыв?",
+            reply_markup=get_menu_after_rating_keyboard()
+        )
+    else:
+        # Отрицательный сценарий
+        await callback.message.edit_text(
+            f"✅ Спасибо за честную оценку {rating_value}⭐.\n\n"
+            "Что бы вы хотели сделать дальше?",
+            reply_markup=get_menu_negative_after_rating_keyboard()
+        )
+
+    await callback.answer()
+
+
+@dp.callback_query(lambda c: c.data == "menu_rating_skip")
+async def handle_menu_rating_skip(callback: types.CallbackQuery, state: FSMContext):
+    """Пропуск оценки для меню"""
+    data = await state.get_data()
+    helped = data.get('menu_helped', True)
+    question_title = data.get('menu_question_title', '')
+    bot_conv_id = data.get('menu_bot_conv_id')
+
+    # Сохраняем отзыв без оценки
+    if db and db.pool:
+        if helped:
+            feedback_text = f"Ответ из меню на вопрос '{question_title[:50]}' был полезен (без оценки)"
+        else:
+            feedback_text = f"Ответ из меню на вопрос '{question_title[:50]}' не помог (без оценки)"
+
+        await db.save_feedback(
+            user_telegram_id=callback.from_user.id,
+            rating=None,
+            feedback_text=feedback_text,
+            conversation_id=bot_conv_id,
+            conversation_type='bot'
+        )
+        logger.info(f"Сохранен отзыв о меню от {callback.from_user.id} без оценки")
+
+    # Возвращаем в главное меню
+    await callback.message.delete()
+    await callback.message.answer(
+        "Главное меню",
+        reply_markup=get_main_keyboard(str(callback.from_user.id))
+    )
+    await state.set_state(SupportStates.waiting_for_question)
+    await callback.answer()
+
+def get_menu_after_rating_keyboard() -> InlineKeyboardMarkup:
+    """Клавиатура выбора действия после положительной оценки ответа из меню"""
+    buttons = [
+        [
+            InlineKeyboardButton(text="✏️ Оставить письменный отзыв", callback_data="menu_write_feedback"),
+            InlineKeyboardButton(text="🏠 В главное меню", callback_data="menu_to_main")
+        ]
+    ]
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+def get_menu_negative_after_rating_keyboard() -> InlineKeyboardMarkup:
+    """Клавиатура для негативной оценки ответа из меню"""
+    buttons = [
+        [
+            InlineKeyboardButton(text="💬 Задать вопрос по-другому", callback_data="menu_ask_question"),
+            InlineKeyboardButton(text="👨‍💼 Вызвать оператора", callback_data="menu_call_operator")
+        ],
+        [
+            InlineKeyboardButton(text="📝 Оставить отзыв", callback_data="menu_write_feedback"),
+            InlineKeyboardButton(text="🏠 В главное меню", callback_data="menu_to_main")
+        ]
+    ]
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+@dp.callback_query(lambda c: c.data == "menu_write_review")
+async def menu_write_review(callback: types.CallbackQuery, state: FSMContext):
+    """Написать развернутый отзыв"""
+    data = await state.get_data()
+    question_title = data.get('menu_question_title', '')
+    rating = data.get('menu_rating')
+    helped = data.get('menu_helped', True)
+
+    await state.update_data(waiting_for_menu_review=True)
+
+    await callback.message.edit_text(
+        f"📝 Пожалуйста, напишите ваш отзыв:\n\n"
+        f"**Вопрос:** {question_title}\n"
+        f"**Оценка:** {rating if rating else 'не указана'}⭐\n\n"
+        f"Что вам понравилось или не понравилось? Что можно улучшить?\n\n"
+        f"Напишите '◀️ Пропустить' чтобы вернуться в главное меню:"
+    )
+    await state.set_state(SupportStates.waiting_for_menu_review)
+    await callback.answer()
+
+
+@dp.message(SupportStates.waiting_for_menu_written_feedback)
+async def process_menu_written_feedback(msg: types.Message, state: FSMContext):
+    """Обработка письменного отзыва об ответе из меню"""
+    user_feedback_text = msg.text
+    user_id = msg.from_user.id
+
+    if user_feedback_text == "◀️ В главное меню":
+        knowledge_menu.reset_navigation(user_id)
+        await back_to_main(msg, state)
+        return
+
+    data = await state.get_data()
+    # Используем правильные названия переменных
+    rating = data.get('rating')
+    # Вот здесь была ошибка - нужно использовать last_menu_question_title
+    last_menu_title = data.get('last_menu_question_title', '')
+    bot_conv_id = data.get('bot_conversation_id')
+    helped_text = data.get('helped_text', '')
+
+    # Формируем правильный отзыв - сохраняем ТЕКСТ ПОЛЬЗОВАТЕЛЯ
+    full_feedback = user_feedback_text
+
+    if db and db.pool:
+        await db.save_feedback(
+            user_id,
+            rating=rating,
+            feedback_text=full_feedback,
+            conversation_id=bot_conv_id,
+            conversation_type='bot'
+        )
+        logger.info(f"Сохранен развернутый отзыв об ответе из меню от {user_id}: {user_feedback_text[:100]}...")
+
+    knowledge_menu.reset_navigation(user_id)
+
+    await msg.answer(
+        "✅ Спасибо за ваш развернутый отзыв! Он поможет нам улучшить базу знаний.\n\n"
+        "Возвращаю вас в главное меню.",
+        reply_markup=get_main_keyboard(str(user_id))
+    )
+    await state.set_state(SupportStates.waiting_for_question)
+
+@dp.callback_query(lambda c: c.data == "menu_feedback_operator")
+async def menu_feedback_operator(callback: types.CallbackQuery, state: FSMContext):
+    """Вызов оператора из меню"""
+    user_id = callback.from_user.id
+
+    # Сбрасываем навигацию
+    knowledge_menu.reset_navigation(user_id)
+
+    # Создаем имитацию сообщения для вызова оператора
+    class FakeMessage:
+        def __init__(self, user_id, full_name, username):
+            self.from_user = type('obj', (object,), {
+                'id': user_id,
+                'full_name': full_name,
+                'username': username
+            })()
+
+    fake_msg = FakeMessage(user_id, callback.from_user.full_name, callback.from_user.username)
+
+    await callback.message.delete()
+    await call_operator(fake_msg, state)
+    await callback.answer()
+
+
+@dp.callback_query(lambda c: c.data == "menu_feedback_write")
+async def menu_feedback_write(callback: types.CallbackQuery, state: FSMContext):
+    """Написать развернутый отзыв"""
+    user_id = callback.from_user.id
+
+    await callback.message.edit_text(
+        "📝 Пожалуйста, напишите ваш отзыв о работе базы знаний.\n\n"
+        "Что бы вы хотели улучшить? Каких ответов не хватает?\n\n"
+        "Напишите '◀️ В главное меню' для выхода или просто отправьте текст:"
+    )
+    await state.set_state(SupportStates.waiting_for_direct_feedback_text_only)
+    await state.update_data(feedback_source='knowledge_menu')
+    await callback.answer()
+
+
+@dp.callback_query(lambda c: c.data == "menu_feedback_main")
+async def menu_feedback_main(callback: types.CallbackQuery, state: FSMContext):
+    """Выход в главное меню"""
+    user_id = callback.from_user.id
+
+    knowledge_menu.reset_navigation(user_id)
+    await close_bot_dialog(user_id)
+
+    await callback.message.delete()
+    await callback.message.answer(
+        "Главное меню",
+        reply_markup=get_main_keyboard(str(user_id))
+    )
+    await state.set_state(SupportStates.waiting_for_question)
+    await callback.answer()
+
+
+@dp.callback_query(lambda c: c.data == "menu_ask_question")
+async def menu_ask_question(callback: types.CallbackQuery, state: FSMContext):
+    """Задать вопрос по-другому"""
+    user_id = callback.from_user.id
+
+    knowledge_menu.reset_navigation(user_id)
+
+    await callback.message.delete()
+    await callback.message.answer(
+        "📝 Опишите вашу проблему подробно своими словами.\n"
+        "Я постараюсь помочь вам как можно быстрее!",
+        reply_markup=ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text="◀️ В главное меню")]], resize_keyboard=True)
+    )
+    await state.set_state(SupportStates.waiting_for_question)
+    await callback.answer()
+
+
+@dp.callback_query(lambda c: c.data == "menu_back_to_topic")
+async def menu_back_to_topic(callback: types.CallbackQuery, state: FSMContext):
+    """Вернуться к текущей теме в меню"""
+    user_id = callback.from_user.id
+
+    await handle_menu_back(callback, state)
+
+
+@dp.callback_query(lambda c: c.data == "menu_call_operator")
+async def menu_call_operator(callback: types.CallbackQuery, state: FSMContext):
+    """Вызов оператора"""
+    user_id = callback.from_user.id
+
+    knowledge_menu.reset_navigation(user_id)
+
+    class FakeMessage:
+        def __init__(self, user_id, full_name, username):
+            self.from_user = type('obj', (object,), {
+                'id': user_id,
+                'full_name': full_name,
+                'username': username
+            })()
+
+    fake_msg = FakeMessage(user_id, callback.from_user.full_name, callback.from_user.username)
+
+    await callback.message.delete()
+    await call_operator(fake_msg, state)
+    await callback.answer()
+
+
+@dp.callback_query(lambda c: c.data == "menu_to_main")
+async def menu_to_main(callback: types.CallbackQuery, state: FSMContext):
+    """Выход в главное меню"""
+    user_id = callback.from_user.id
+
+    knowledge_menu.reset_navigation(user_id)
+    await close_bot_dialog(user_id)
+
+    await callback.message.delete()
+    await callback.message.answer(
+        "Главное меню",
+        reply_markup=get_main_keyboard(str(user_id))
+    )
+    await state.set_state(SupportStates.waiting_for_question)
+    await callback.answer()
+
+# ============= Управление иерархическим меню администратором =============
+@dp.message(Command('menu_edit'))
+async def cmd_edit_menu(message: types.Message):
+    """Команда для редактирования меню (только для админов)"""
+    if not is_admin(str(message.from_user.id)):
+        await message.answer("❌ У вас нет прав для этой команды")
+        return
+
+    await message.answer(
+        "📚 **Управление меню знаний**\n\n"
+        "Файл структуры меню находится по пути:\n"
+        "`support_bot/menu_structure.json`\n\n"
+        "Для редактирования:\n"
+        "1. Откройте файл в любом текстовом редакторе\n"
+        "2. Измените структуру (можно добавлять/удалять узлы)\n"
+        "3. Перезагрузите бота или используйте команду /menu_reload\n\n"
+        "**Структура узла:**\n"
+        "```json\n"
+        "{\n"
+        '  "id": "unique_id",\n'
+        '  "title": "Название",\n'
+        '  "type": "category|sub_category|question",\n'
+        '  "intent": "password_reset|payment_issue|technical_issue|greeting",\n'
+        '  "custom_response": "Свой ответ (опционально)",\n'
+        '  "children": [...]\n'
+        "}\n"
+        "```",
+        parse_mode="Markdown"
+    )
+
+
+@dp.message(Command('menu_reload'))
+async def cmd_reload_menu(message: types.Message):
+    """Перезагрузка меню из файла (только для админов)"""
+    if not is_admin(str(message.from_user.id)):
+        await message.answer("❌ У вас нет прав для этой команды")
+        return
+
+    try:
+        knowledge_menu._load_menu()
+        await message.answer("✅ Меню успешно перезагружено из файла!")
+    except Exception as e:
+        await message.answer(f"❌ Ошибка перезагрузки меню: {str(e)}")
+
+
+# ============= ОТДЕЛЬНЫЙ ОБРАБОТЧИК ДЛЯ КНОПКИ "ОСТАВИТЬ ОТЗЫВ" =============
+@dp.message(lambda message: message.text == "📝 Оставить отзыв")
+async def direct_feedback_request(message: types.Message, state: FSMContext):
+    """Обработка нажатия на кнопку 'Оставить отзыв' в главном меню"""
+    user_id = message.from_user.id
+
+    await message.answer(
+        "📝 Оцените работу бота или напишите отзыв без оценки:\n\n"
+        "• Выберите оценку звездами\n"
+        "• Или нажмите 'Только отзыв' чтобы написать текст без оценки\n"
+        "• Или нажмите 'Пропустить' для отмены",
+        reply_markup=get_direct_rating_keyboard()
+    )
+    await state.set_state(SupportStates.waiting_for_direct_feedback)
+
+
+@dp.callback_query(lambda c: c.data == "direct_only_feedback")
+async def direct_only_feedback(callback: types.CallbackQuery, state: FSMContext):
+    """Только письменный отзыв без оценки"""
+    await callback.message.edit_text(
+        "📝 Пожалуйста, напишите ваш отзыв о работе бота.\n\n"
+        "Что вам понравилось? Что можно улучшить?\n\n"
+        "Или нажмите '◀️ В главное меню' для возврата."
+    )
+    await state.set_state(SupportStates.waiting_for_direct_feedback_text_only)
+    await callback.answer()
+
+
+# ============= ОБРАБОТЧИКИ ДЛЯ ПРЯМОГО ОТЗЫВА ИЗ ГЛАВНОГО МЕНЮ =============
+@dp.callback_query(lambda c: c.data.startswith('direct_rating_') and c.data.split('_')[2].isdigit())
+async def handle_direct_rating(callback: types.CallbackQuery, state: FSMContext):
+    """Выбор оценки в прямом отзыве"""
+    user_id = callback.from_user.id
+    rating_value = int(callback.data.split('_')[2])
+
+    await state.update_data(direct_rating=rating_value)
+
+    await callback.message.edit_text(
+        f"✅ Спасибо за оценку {rating_value}⭐!\n\n"
+        "Хотите оставить развернутый отзыв или вернуться в главное меню?",
+        reply_markup=get_direct_rating_options_keyboard()
+    )
+    await callback.answer()
+
+
+@dp.callback_query(lambda c: c.data == "direct_write_feedback")
+async def handle_direct_write_feedback(callback: types.CallbackQuery, state: FSMContext):
+    """Запрос письменного отзыва при прямом отзыве (с оценкой)"""
+    await callback.message.edit_text(
+        "📝 Пожалуйста, напишите ваш развернутый отзыв о работе бота.\n\n"
+        "Что вам понравилось? Что можно улучшить?\n\n"
+        "Или нажмите '◀️ В главное меню' для возврата."
+    )
+    await state.set_state(SupportStates.waiting_for_direct_feedback_text_with_rating)
+    await callback.answer()
+
+
+@dp.callback_query(lambda c: c.data == "direct_to_main")
+async def direct_to_main(callback: types.CallbackQuery, state: FSMContext):
+    """Возврат в главное меню после прямого отзыва с оценкой"""
+    data = await state.get_data()
+    rating = data.get('direct_rating')
+
+    if db and db.pool and rating:
+        await db.save_feedback(
+            callback.from_user.id,
+            rating=rating,
+            conversation_type=None,
+            conversation_id=None
+        )
+        logger.info(f"Сохранен прямой отзыв с оценкой {rating} от пользователя {callback.from_user.id}")
+
+    await callback.message.delete()
+    await callback.message.answer(
+        "Главное меню",
+        reply_markup=get_main_keyboard(str(callback.from_user.id))
+    )
+    await state.set_state(SupportStates.waiting_for_question)
+    await callback.answer()
+
+
+@dp.callback_query(lambda c: c.data == "direct_rating_skip")
+async def direct_rating_skip(callback: types.CallbackQuery, state: FSMContext):
+    """Пропуск оценки при прямом отзыве"""
+    await callback.message.edit_text(
+        "👍 Спасибо за обратную связь!\n\n"
+        "Возвращаю вас в главное меню."
+    )
+    await callback.message.delete()
+    await callback.message.answer(
+        "Главное меню",
+        reply_markup=get_main_keyboard(str(callback.from_user.id))
+    )
+    await state.set_state(SupportStates.waiting_for_question)
+    await callback.answer()
+
+
+@dp.message(SupportStates.waiting_for_direct_feedback_text_only)
+async def process_direct_text_only_feedback(msg: types.Message, state: FSMContext):
+    """Обработка письменного отзыва без оценки"""
+    user_feedback_text = msg.text
+    user_id = msg.from_user.id
+
+    if user_feedback_text == "◀️ В главное меню":
+        await back_to_main(msg, state)
+        return
+
+    if db and db.pool:
+        await db.save_feedback(
+            user_id,
+            rating=None,
+            feedback_text=user_feedback_text,
+            conversation_type=None,
+            conversation_id=None
+        )
+        logger.info(f"Сохранен текстовый отзыв (без оценки) от пользователя {user_id}: {user_feedback_text[:100]}...")
+
+    await msg.answer(
+        "✅ Спасибо за ваш отзыв! Он поможет нам стать лучше.\n\n"
+        "Возвращаю вас в главное меню.",
+        reply_markup=get_main_keyboard(str(user_id))
+    )
+    await state.set_state(SupportStates.waiting_for_question)
+
+
+@dp.message(SupportStates.waiting_for_direct_feedback_text_with_rating)
+async def process_direct_feedback_with_rating(msg: types.Message, state: FSMContext):
+    """Обработка письменного отзыва с оценкой"""
+    user_feedback_text = msg.text
+    user_id = msg.from_user.id
+
+    if user_feedback_text == "◀️ В главное меню":
+        await back_to_main(msg, state)
+        return
+
+    data = await state.get_data()
+    rating = data.get('direct_rating')
+
+    if db and db.pool:
+        await db.save_feedback(
+            user_id,
+            rating=rating,
+            feedback_text=user_feedback_text,
+            conversation_type=None,
+            conversation_id=None
+        )
+        logger.info(
+            f"Сохранен развернутый отзыв с оценкой {rating} от пользователя {user_id}: {user_feedback_text[:100]}...")
+
+    await msg.answer(
+        "✅ Спасибо за ваш развернутый отзыв! Он поможет нам стать лучше.\n\n"
+        "Возвращаю вас в главное меню.",
+        reply_markup=get_main_keyboard(str(user_id))
+    )
+    await state.set_state(SupportStates.waiting_for_question)
+
+
+@dp.message(SupportStates.waiting_for_direct_feedback)
+async def process_direct_written_feedback(msg: types.Message, state: FSMContext):
+    """Обработка письменного отзыва из главного меню"""
+    user_feedback_text = msg.text
+    user_id = msg.from_user.id
+
+    if user_feedback_text == "◀️ В главное меню":
+        await back_to_main(msg, state)
+        return
+
+    data = await state.get_data()
+    rating = data.get('direct_rating')
+
+    if db and db.pool:
+        await db.save_feedback(
+            user_id,
+            rating=rating,
+            feedback_text=user_feedback_text,
+            conversation_type=None,
+            conversation_id=None
+        )
+        logger.info(f"Сохранен прямой развернутый отзыв от пользователя {user_id}: {user_feedback_text[:100]}...")
+
+    await msg.answer(
+        "✅ Спасибо за ваш развернутый отзыв! Он поможет нам стать лучше.\n\n"
+        "Возвращаю вас в главное меню.",
+        reply_markup=get_main_keyboard(str(user_id))
+    )
+    await state.set_state(SupportStates.waiting_for_question)
+
+
+# ============= ГЛАВНАЯ ЛОГИКА ОПЕРАТОРА =============
+@dp.message(lambda message: message.text == "👨‍💼 Оператор")
+async def call_operator(msg: types.Message, state: FSMContext):
+    user_id = msg.from_user.id
+
+    if is_admin(str(user_id)) or is_operator(str(user_id)):
+        await msg.answer("❌ Вы администратор или оператор. Для связи с оператором войдите как обычный пользователь.")
+        return
+
+    if is_tester(str(user_id)) and get_user_role(str(user_id)) == 'admin':
+        await msg.answer("❌ Вы в режиме оператора. Переключитесь на роль пользователя через кнопку 'Сменить роль'.")
+        return
+
+    if user_id in active_operator_dialogs:
+        await msg.answer("⚠️ У вас уже есть активный диалог с оператором.")
+        return
+
+    if user_id in active_requests:
+        await msg.answer("⚠️ Ваш запрос уже обрабатывается. Пожалуйста, ожидайте.")
+        return
+
+    if db and db.pool:
+        await db.get_or_create_user(user_id, msg.from_user.username, msg.from_user.first_name, msg.from_user.last_name)
+
+    admin_ids = config('ADMIN_IDS', '').split(',')
+    operator_ids = config('OPERATOR_IDS', '').split(',')
+    test_ids = config('TEST_IDS', '').split(',')
+
+    free_operators = []
+    for aid in admin_ids:
+        if aid and int(aid) not in active_operator_dialogs:
+            free_operators.append(int(aid))
+    for oid in operator_ids:
+        if oid and int(oid) not in active_operator_dialogs:
+            free_operators.append(int(oid))
+    for tid in test_ids:
+        if tid and tester_roles.get(tid) == 'admin' and int(tid) not in active_operator_dialogs:
+            free_operators.append(int(tid))
+
+    import uuid
+    request_id = str(uuid.uuid4())[:8]
+    active_requests[user_id] = request_id
+
+    if free_operators:
+        sent = await broadcast_request_to_free_operators(user_id, msg.from_user.full_name,
+                                                         msg.from_user.username or "нет", request_id)
+        if sent > 0:
+            await msg.answer(
+                "👨‍💼 Запрос отправлен операторам.\nОжидайте ответа.\n\nВы можете отменить запрос кнопкой ниже.",
+                reply_markup=get_cancel_operator_keyboard())
+            await state.set_state(SupportStates.waiting_for_operator)
+            return
+
+    pending_requests.append({
+        'user_id': user_id,
+        'user_name': msg.from_user.full_name,
+        'username': msg.from_user.username or "нет",
+        'timestamp': datetime.now().strftime('%H:%M:%S'),
+        'request_id': request_id
+    })
+    await msg.answer(
+        "👨‍💼 Все операторы заняты. Вы добавлены в очередь ожидания.\n\nВы можете отменить запрос кнопкой ниже.",
+        reply_markup=get_cancel_operator_keyboard())
+    await state.set_state(SupportStates.waiting_for_operator)
+
+
+@dp.callback_query(lambda c: c.data == "cancel_operator_request")
+async def cancel_request(callback: types.CallbackQuery, state: FSMContext):
+    user_id = callback.from_user.id
+
+    user_name = callback.from_user.full_name
+    user_username = callback.from_user.username or "нет username"
+
+    for req in pending_requests[:]:
+        if req['user_id'] == user_id:
+            pending_requests.remove(req)
+            break
+
+    if user_id in active_requests:
+        del active_requests[user_id]
+
+    # Уведомляем только операторов (НЕ администраторов)
+    operator_ids = config('OPERATOR_IDS', '').split(',')
+    test_ids = config('TEST_IDS', '').split(',')
+
+    notification_text = (
+        f"❌ **Пользователь отменил запрос на диалог!**\n\n"
+        f"👤 Пользователь: {user_name}\n"
+        f"🆔 ID: {user_id}\n"
+        f"📱 Username: @{user_username}\n"
+        f"⏰ Время отмены: {datetime.now().strftime('%H:%M:%S')}"
+    )
+
+    # Только операторам
+    for operator_id in operator_ids:
+        if operator_id:
+            try:
+                await bot.send_message(int(operator_id), notification_text, parse_mode="Markdown")
+            except:
+                pass
+
+    # Тестировщикам в роли оператора
+    for test_id in test_ids:
+        if test_id and tester_roles.get(test_id) == 'admin':
+            try:
+                await bot.send_message(int(test_id), notification_text, parse_mode="Markdown")
+            except:
+                pass
+
+    await callback.message.delete()
+    await callback.message.answer("✅ Запрос к оператору отменен", reply_markup=get_main_keyboard(str(user_id)))
+    await state.set_state(SupportStates.waiting_for_question)
+    await callback.answer()
+
+
+@dp.callback_query(lambda c: c.data and c.data.startswith('accept_request_'))
+async def accept_request(callback: types.CallbackQuery, state: FSMContext):
+    parts = callback.data.split('_')
+    admin_id = callback.from_user.id
+    user_id = int(parts[2])
+    request_id = parts[3] if len(parts) > 3 else None
+
+    # Проверяем, может ли пользователь принимать запросы
+    can_accept = is_operator(str(admin_id)) or (is_tester(str(admin_id)) and tester_roles.get(str(admin_id)) == 'admin')
+
+    if not can_accept:
+        await callback.message.edit_text(f"{callback.message.text}\n\n❌ **Только операторы могут принимать запросы!**",
+                                         parse_mode="Markdown")
+        await callback.answer("❌ Только операторы могут принимать запросы", show_alert=True)
+        return
+
+    # Проверяем, не принял ли уже кто-то этот запрос
+    if user_id in accepted_requests:
+        operator_id = accepted_requests[user_id]
+        await callback.message.edit_text(
+            f"{callback.message.text}\n\n❌ **Запрос уже принят другим оператором!**\n\n"
+            f"Пользователь уже общается с оператором.",
+            parse_mode="Markdown")
+        await callback.answer("❌ Запрос уже принят", show_alert=True)
+        return
+
+    if user_id not in active_requests:
+        await callback.message.edit_text(f"{callback.message.text}\n\n❌ **Запрос был отменен пользователем.**",
+                                         parse_mode="Markdown")
+        await callback.answer("❌ Запрос отменен", show_alert=True)
+        return
+
+    if request_id and active_requests.get(user_id) != request_id:
+        await callback.message.edit_text(f"{callback.message.text}\n\n❌ **Запрос был отменен пользователем.**",
+                                         parse_mode="Markdown")
+        await callback.answer("❌ Запрос отменен", show_alert=True)
+        return
+
+    if admin_id in active_operator_dialogs:
+        await callback.answer("❌ Вы уже в диалоге с другим пользователем", show_alert=True)
+        return
+
+    if user_id in active_operator_dialogs:
+        await callback.answer("❌ Пользователь уже занят другим оператором", show_alert=True)
+        return
+
+    # Отмечаем, что запрос принят
+    accepted_requests[user_id] = admin_id
+
+    # Удаляем из очереди и активных запросов
+    for req in pending_requests[:]:
+        if req['user_id'] == user_id:
+            pending_requests.remove(req)
+            break
+    if user_id in active_requests:
+        del active_requests[user_id]
+
+    if db and db.pool:
+        try:
+            conv = await db.get_or_create_operator_conversation(user_id)
+            logger.info(f"Используется операторский диалог #{conv['id']} для пользователя {user_id}")
+            await db.assign_operator(user_id, admin_id)
+        except Exception as e:
+            logger.error(f"Ошибка создания/обновления диалога в БД: {e}")
+
+    active_operator_dialogs[admin_id] = user_id
+    active_operator_dialogs[user_id] = admin_id
+
+    try:
+        await callback.message.delete()
+    except:
+        pass
+
+    await bot.send_message(admin_id,
+                           "👨‍💼 **Вы подключились к диалогу!**\n\n"
+                           "Просто напишите ответ, и он будет отправлен пользователю.\n"
+                           "Для завершения диалога нажмите 'Завершить диалог'.",
+                           reply_markup=get_operator_keyboard(is_admin_user=False))
+
+    await state.set_state(SupportStates.admin_replying)
+    await state.update_data(current_user=user_id)
+
+    await bot.send_message(user_id,
+                           "👨‍💼 **Оператор подключился!**\n\n"
+                           "Для завершения диалога нажмите 'Завершить диалог'.",
+                           reply_markup=get_operator_keyboard(is_admin_user=False))
+
+    user_context = dp.fsm.get_context(bot=bot, user_id=user_id, chat_id=user_id)
+    await user_context.set_state(SupportStates.waiting_for_operator)
+
+    user_data = await state.get_data()
+    pending_msgs = user_data.get('pending_messages', [])
+    if pending_msgs:
+        for pm in pending_msgs:
+            await bot.send_message(admin_id, f"📨 **Сохраненное сообщение от пользователя:**\n\n{pm['text']}")
+        await state.update_data(pending_messages=[])
+
+    await callback.answer("✅ Вы подключились к диалогу")
+
+
+@dp.callback_query(lambda c: c.data == "confirm_end_dialog")
+async def confirm_end_dialog_callback(callback: types.CallbackQuery):
+    await callback.message.delete()
+    await perform_end_operator_dialog(callback.from_user.id)
+    await callback.answer()
+
+
+@dp.callback_query(lambda c: c.data == "cancel_end_dialog")
+async def cancel_end_dialog_callback(callback: types.CallbackQuery):
+    await callback.message.delete()
+    await callback.message.answer("✅ Диалог продолжается")
+    await callback.answer()
+
+
+@dp.message(SupportStates.admin_replying)
+async def admin_reply(msg: types.Message, state: FSMContext):
+    admin_id = msg.from_user.id
+
+    if admin_id not in active_operator_dialogs:
+        await msg.answer("❌ Нет активного диалога. Нажмите 'Главное меню' для продолжения.",
+                         reply_markup=get_main_keyboard(str(admin_id)))
+        await state.set_state(SupportStates.waiting_for_question)
+        return
+
+    user_id = active_operator_dialogs[admin_id]
+
+    conv = None
+    if db and db.pool:
+        conv = await db.get_active_operator_conversation(user_id)
+
+    if msg.text == "🔚 Завершить диалог":
+        await msg.answer("⚠️ Вы уверены, что хотите завершить диалог с пользователем?",
+                         reply_markup=get_confirm_end_dialog_keyboard())
+        return
+
+    try:
+        if conv:
+            await save_operator_response_message(conv['id'], admin_id, msg.text)
+        await bot.send_message(user_id, f"👨‍💼 **Оператор:**\n\n{msg.text}")
+        await msg.answer("✅ Ответ отправлен пользователю")
+    except Exception as e:
+        logger.error(f"Ошибка в admin_reply: {e}", exc_info=True)
+        await msg.answer(f"❌ Ошибка отправки: {e}")
+
+
+@dp.message(SupportStates.waiting_for_operator)
+async def user_in_dialog_message(msg: types.Message, state: FSMContext):
+    user_id = msg.from_user.id
+
+    if msg.text == "🔚 Завершить диалог":
+        if user_id in active_operator_dialogs:
+            await msg.answer("⚠️ Вы уверены, что хотите завершить диалог с оператором?",
+                             reply_markup=get_confirm_end_dialog_keyboard())
+        else:
+            await msg.answer("🔚 У вас нет активного диалога с оператором.",
+                             reply_markup=get_main_keyboard(str(user_id)))
+            await state.set_state(SupportStates.waiting_for_question)
+        return
+
+    if user_id in active_operator_dialogs:
+        admin_id = active_operator_dialogs[user_id]
+
+        conv = None
+        if db and db.pool:
+            conv = await db.get_active_operator_conversation(user_id)
+
+        try:
+            if conv:
+                await save_user_operator_message(conv['id'], user_id, msg.text)
+            await bot.send_message(admin_id, f"📨 **Сообщение от пользователя:**\n\n{msg.text}")
+            await msg.answer("✅ Сообщение передано оператору")
+        except Exception as e:
+            logger.error(f"Ошибка в user_in_dialog_message: {e}", exc_info=True)
+            await msg.answer("❌ Ошибка при отправке сообщения оператору")
+        return
+
+    is_in_queue = any(req['user_id'] == user_id for req in pending_requests)
+    if is_in_queue:
+        data = await state.get_data()
+        pending = data.get('pending_messages', [])
+        pending.append({'text': msg.text, 'time': datetime.now().isoformat()})
+        await state.update_data(pending_messages=pending)
+        await msg.answer("📝 Ваше сообщение сохранено. Оператор получит его, когда подключится.")
+    else:
+        await msg.answer("⏳ Время ожидания оператора истекло. Нажмите 'Оператор' для нового запроса.",
+                         reply_markup=get_main_keyboard(str(user_id)))
+        await state.set_state(SupportStates.waiting_for_question)
+
+
+# ============= ОБРАБОТЧИК ПРОСМОТРА ОТЗЫВОВ =============
+@dp.message(lambda message: message.text == "📝 Просмотр отзывов")
+async def view_feedbacks_command(message: types.Message):
+    """Команда для просмотра отзывов"""
+    await send_feedbacks_list(message, is_callback=False)
+
+
+async def send_feedbacks_list(target, is_callback: bool = False):
+    """Отправить список отзывов (работает и с message, и с callback)"""
+    role = get_user_role(str(target.from_user.id))
+    if role not in ['admin', 'tester', 'operator']:
+        if is_callback:
+            await target.answer("❌ У вас нет прав для просмотра отзывов", show_alert=True)
+        else:
+            await target.answer("❌ У вас нет прав для просмотра отзывов")
+        return
+
+    if not db or not db.pool:
+        await target.answer("❌ База данных не подключена")
+        return
+
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📥 Скачать все отзывы", callback_data="download_all_feedbacks")]
+    ])
+
+    feedbacks = await db.get_feedbacks(limit=20)
+
+    if not feedbacks:
+        await target.answer("📝 Пока нет ни одного отзыва.")
+        return
+
+    text = "📝 **Последние отзывы:**\n\n"
+    for i, fb in enumerate(feedbacks, 1):
+        user_name = fb.get('user_display_name') or fb.get('first_name') or fb.get(
+            'username') or f"User {fb.get('telegram_id')}"
+        rating_str = f"⭐ {fb['rating']}" if fb.get('rating') else "Без оценки"
+        conv_type = f" [{fb.get('conversation_type', 'общий')}]" if fb.get('conversation_type') else ""
+
+        text += f"{i}. **{user_name}**{conv_type}\n"
+        text += f"   {rating_str}\n"
+        text += f"   📅 {fb['created_at'].strftime('%Y-%m-%d %H:%M') if isinstance(fb['created_at'], datetime) else fb['created_at'][:16]}\n"
+
+        if fb.get('feedback_text'):
+            feedback_preview = fb['feedback_text'][:100] + "..." if len(fb['feedback_text']) > 100 else fb[
+                'feedback_text']
+            text += f"   💬 {feedback_preview}\n"
+        text += "\n"
+
+    if db and db.pool:
+        async with db.pool.acquire() as conn:
+            stats = await conn.fetchrow("""
+                SELECT 
+                    COUNT(*) as total,
+                    COUNT(CASE WHEN rating IS NOT NULL THEN 1 END) as with_rating,
+                    AVG(rating) as avg_rating,
+                    COUNT(CASE WHEN conversation_type = 'bot' THEN 1 END) as bot_feedbacks,
+                    COUNT(CASE WHEN conversation_type = 'operator' THEN 1 END) as operator_feedbacks
+                FROM feedbacks
+            """)
+            if stats:
+                text += f"\n📊 **Статистика:**\n"
+                text += f"   • Всего отзывов: {stats['total']}\n"
+                text += f"   • С оценкой: {stats['with_rating']}\n"
+                text += f"   • Средняя оценка: {stats['avg_rating']:.1f}⭐\n" if stats[
+                    'avg_rating'] else "   • Средняя оценка: нет\n"
+                text += f"   • О боте: {stats['bot_feedbacks']}\n"
+                text += f"   • Об операторах: {stats['operator_feedbacks']}\n"
+
+    if len(text) > 4000:
+        import io
+        file_content = text.encode('utf-8')
+        await target.answer_document(
+            types.BufferedInputFile(file_content, filename="feedbacks_preview.txt"),
+            caption="📊 Предпросмотр последних отзывов (20 шт.)\n\nНажмите кнопку ниже для скачивания всех отзывов:",
+            reply_markup=keyboard
+        )
+    else:
+        await target.answer(text, parse_mode="Markdown", reply_markup=keyboard)
+
+
+@dp.callback_query(lambda c: c.data == "download_all_feedbacks")
+async def download_all_feedbacks(callback: types.CallbackQuery):
+    """Скачать все отзывы в файл"""
+    role = get_user_role(str(callback.from_user.id))
+    if role not in ['admin', 'tester', 'operator']:
+        await callback.answer("❌ У вас нет прав для этой операции", show_alert=True)
+        return
+
+    if not db or not db.pool:
+        await callback.answer("❌ База данных не подключена", show_alert=True)
+        return
+
+    chat_id = callback.message.chat.id
+    loading_msg = await callback.message.edit_text("📊 Собираю все отзывы... Пожалуйста, подождите.")
+
+    try:
+        all_feedbacks = await db.get_all_feedbacks()
+
+        if not all_feedbacks:
+            await loading_msg.edit_text("📝 Пока нет ни одного отзыва.")
+            await callback.answer()
+            return
+
+        import csv
+        import io
+
+        output = io.StringIO()
+        writer = csv.writer(output, delimiter=';', quoting=csv.QUOTE_MINIMAL)
+
+        writer.writerow([
+            'ID', 'Пользователь', 'Telegram ID', 'Username', 'Имя', 'Фамилия',
+            'Оценка', 'Отзыв', 'Тип диалога', 'ID диалога', 'Дата создания'
+        ])
+
+        for fb in all_feedbacks:
+            writer.writerow([
+                fb.get('id', ''),
+                fb.get('user_display_name', ''),
+                fb.get('telegram_id', ''),
+                fb.get('username', ''),
+                fb.get('first_name', ''),
+                fb.get('last_name', ''),
+                fb.get('rating', ''),
+                fb.get('feedback_text', '').replace('\n', ' ').replace('\r', ' ') if fb.get('feedback_text') else '',
+                fb.get('conversation_type', ''),
+                fb.get('conversation_id', ''),
+                fb.get('created_at', '').strftime('%Y-%m-%d %H:%M:%S') if isinstance(fb.get('created_at'),
+                                                                                     datetime) else fb.get('created_at',
+                                                                                                           '')
+            ])
+
+        file_content = output.getvalue().encode('utf-8-sig')
+        output.close()
+
+        filename = f"feedbacks_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
+
+        await loading_msg.delete()
+
+        await bot.send_document(
+            chat_id,
+            types.BufferedInputFile(file_content, filename=filename),
+            caption=f"📊 **Отчет по отзывам**\n\n"
+                    f"• Всего отзывов: {len(all_feedbacks)}\n"
+                    f"• Дата выгрузки: {datetime.now().strftime('%d.%m.%Y %H:%M:%S')}\n\n"
+                    f"Файл в формате CSV для удобного анализа."
+        )
+
+        class FakeMessage:
+            def __init__(self, chat_id, user_id):
+                self.chat = type('obj', (object,), {'id': chat_id})()
+                self.from_user = type('obj', (object,), {'id': user_id})()
+
+        fake_msg = FakeMessage(chat_id, callback.from_user.id)
+        await send_feedbacks_list(fake_msg, is_callback=False)
+
+    except Exception as e:
+        logger.error(f"Ошибка при выгрузке отзывов: {e}", exc_info=True)
+        await loading_msg.edit_text(f"❌ Ошибка при выгрузке отзывов: {str(e)}")
+
+    await callback.answer()
+
+
+@dp.message(lambda message: message.text == "🔄 Переобучить")
+async def retrain_model(message: types.Message):
+    role = get_user_role(str(message.from_user.id))
+    if role not in ['admin', 'tester']:
+        await message.answer("❌ У вас нет прав для этой команды")
+        return
+    status_msg = await message.answer("🔄 **Начинаю переобучение модели...**", parse_mode="Markdown")
+    try:
+        success = nlp_components.ml.train()
+        if success:
+            await status_msg.edit_text("✅ **Модель успешно переобучена!**", parse_mode="Markdown")
+        else:
+            await status_msg.edit_text("❌ **Ошибка переобучения**\n\nНедостаточно примеров (нужно минимум 10)",
+                                       parse_mode="Markdown")
+    except Exception as e:
+        await status_msg.edit_text(f"❌ **Ошибка:** {str(e)}", parse_mode="Markdown")
+
+
+@dp.message(lambda message: message.text == "◀️ В главное меню")
+async def back_to_main(message: types.Message, state: FSMContext):
+    user_id = message.from_user.id
+
+    if user_id in active_operator_dialogs:
+        await message.answer(
+            "⚠️ Вы не можете вернуться в главное меню во время диалога с оператором.\nСначала завершите диалог.",
+            reply_markup=get_operator_keyboard(is_admin_user=is_admin(str(user_id))))
+        return
+
+    await close_bot_dialog(user_id)
+    await state.set_state(SupportStates.waiting_for_question)
+    await message.answer("Главное меню", reply_markup=get_main_keyboard(str(user_id)))
+
+
+@dp.message(lambda message: message.text and message.text.startswith("🎭 Сменить роль"))
+async def switch_role_button(message: types.Message, state: FSMContext):
+    user_id = str(message.from_user.id)
+    if not is_tester(user_id):
+        await message.answer("❌ Эта функция доступна только тестировщикам.")
+        return
+    if int(user_id) in active_operator_dialogs:
+        await message.answer("⚠️ Вы не можете переключить роль во время активного диалога.")
+        return
+    current = tester_roles.get(user_id, 'user')
+    names = {'user': 'пользователь', 'admin': 'оператор'}
+    await message.answer(
+        f"🎭 **Переключение роли**\n\nТекущая роль: {names.get(current, 'неизвестно')}\n\nВыберите новую роль:",
+        reply_markup=get_role_switch_keyboard(current))
+    await state.set_state(SupportStates.waiting_for_role_switch)
+
+
+# ============= ОСНОВНЫЕ ОБРАБОТЧИКИ =============
+@dp.message(SupportStates.waiting_for_question)
+async def process_question(msg: types.Message, state: FSMContext):
+    user_id = msg.from_user.id
+    question = msg.text
+
+    system = ["❓ Задать вопрос", "ℹ️ Помощь", "📊 Статистика", "👨‍💼 Оператор", "📝 Оставить отзыв",
+              "◀️ В главное меню", "🔄 Переобучить", "📝 Просмотр отзывов", "🔚 Завершить диалог"]
+    if question in system or question.startswith("🎭 Сменить роль"):
+        return
+
+    if not nlp_components.initialized:
+        await msg.answer("⚙️ Бот инициализируется...")
+        return
+
+    try:
+        await save_user_bot_message(user_id, question)
+        logger.info(f"Сообщение пользователя {user_id} сохранено")
+
+        result = nlp_components.nlp.process(str(user_id), question)
+        logger.info(f"Получен ответ от NLP: {result['intent']}")
+
+        await save_bot_response_message(user_id, result['response'], result['intent'], result['confidence'])
+        logger.info(f"Ответ бота для пользователя {user_id} сохранен")
+
+        await state.update_data(last_message=question, last_intent=result['intent'],
+                                last_confidence=result['confidence'])
+
+        response = result['response']
+        if result['confidence'] < 0.3:
+            response += "\n\n⚠️ Я не совсем уверен в ответе. Возможно, вам поможет оператор?"
+        elif result['confidence'] < 0.6:
+            response += "\n\n💡 Если ответ не помог, нажмите 'Оператор' или 'Оставить отзыв'."
+
+        if result['entities']['emails']:
+            response += f"\n\n📧 Email: {result['entities']['emails'][0]}"
+        if result['entities']['phones']:
+            response += f"\n📱 Телефон: {result['entities']['phones'][0]}"
+
+        try:
+            await msg.answer(response, parse_mode="Markdown")
+        except:
+            await msg.answer(response)
+        await msg.answer("Был ли ответ полезным?", reply_markup=get_feedback_keyboard(str(user_id)))
+
+    except Exception as e:
+        logger.error(f"Ошибка в process_question: {e}", exc_info=True)
+        await msg.answer("❌ Произошла ошибка при обработке вопроса. Пожалуйста, попробуйте позже.")
+
+
+@dp.message(SupportStates.waiting_for_role_switch)
+async def process_role_waiting(msg: types.Message, state: FSMContext):
+    await msg.answer("Пожалуйста, выберите роль с помощью кнопок выше.",
+                     reply_markup=get_role_switch_keyboard(tester_roles.get(str(msg.from_user.id), 'user')))
+
+
+@dp.message(SupportStates.waiting_for_intent_correction)
+async def process_intent_correct(msg: types.Message, state: FSMContext):
+    data = await state.get_data()
+    original = data.get('correcting_message')
+    if original:
+        nlp_components.kb.add_example(text=original, intent=msg.text, language='ru')
+        await msg.answer("✅ Спасибо за исправление!\nНе забудьте переобучить модель.",
+                         reply_markup=get_main_keyboard(str(msg.from_user.id)))
+    else:
+        await msg.answer("❌ Ошибка. Попробуйте еще раз.", reply_markup=get_main_keyboard(str(msg.from_user.id)))
+    await state.set_state(SupportStates.waiting_for_question)
+
+
+# ============= ОБРАБОТЧИКИ ОЦЕНОК =============
+@dp.callback_query(lambda c: c.data == "rating_write_feedback")
+async def handle_write_feedback(callback: types.CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    from_menu = data.get('from_menu', False)
+
+    if from_menu:
+        await callback.message.edit_text(
+            "📝 Пожалуйста, напишите ваш отзыв о работе базы знаний.\n\n"
+            "Что вам понравилось? Что можно улучшить?\n\n"
+            "Или нажмите '◀️ В главное меню' для возврата."
+        )
+        await state.set_state(SupportStates.waiting_for_menu_written_feedback)
+    else:
+        await callback.message.edit_text(
+            "📝 Пожалуйста, напишите ваш развернутый отзыв о работе бота.\n\n"
+            "Что вам понравилось? Что можно улучшить?\n\n"
+            "Или нажмите '◀️ В главное меню' для возврата."
+        )
+        await state.set_state(SupportStates.waiting_for_written_feedback)
+    await callback.answer()
+
+
+@dp.callback_query(lambda c: c.data == "rating_to_main")
+async def rating_to_main(callback: types.CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    helped_text = data.get('helped_text', '')
+    rating = data.get('rating')
+    bot_conv_id = data.get('bot_conversation_id')
+    from_menu = data.get('from_menu', False)
+    last_menu_title = data.get('last_menu_title', '')
+
+    if from_menu:
+        feedback_text = f"Ответ из меню на вопрос '{last_menu_title[:50]}' {'был полезен' if helped_text == 'Помогло' else 'не помог'}"
+    else:
+        feedback_text = helped_text if helped_text else None
+
+    if db and db.pool and (rating is not None or feedback_text):
+        await db.save_feedback(
+            callback.from_user.id,
+            rating=rating,
+            feedback_text=feedback_text,
+            conversation_id=bot_conv_id,
+            conversation_type='bot'
+        )
+
+    if from_menu:
+        knowledge_menu.reset_navigation(callback.from_user.id)
+
+    await callback.message.delete()
+    await callback.message.answer("Главное меню", reply_markup=get_main_keyboard(str(callback.from_user.id)))
+    await state.set_state(SupportStates.waiting_for_question)
+    await callback.answer()
+
+
+@dp.callback_query(lambda c: c.data == "rating_continue_dialog")
+async def rating_continue_dialog(callback: types.CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    helped_text = data.get('helped_text', '')
+    rating = data.get('rating')
+    bot_conv_id = data.get('bot_conversation_id')
+
+    if rating and helped_text:
+        feedback_text = f"{helped_text}"
+    elif helped_text:
+        feedback_text = helped_text
+    else:
+        feedback_text = None
+
+    if db and db.pool and feedback_text:
+        await db.save_feedback(
+            callback.from_user.id,
+            rating=rating,
+            feedback_text=feedback_text,
+            conversation_id=bot_conv_id,
+            conversation_type='bot'
+        )
+
+    await callback.message.delete()
+    await callback.message.answer(
+        "📝 Продолжаем диалог. Опишите вашу проблему подробнее:"
+    )
+    await state.set_state(SupportStates.waiting_for_question)
+    await callback.answer()
+
+
+@dp.message(lambda message: message.text == "👨‍💼 Оператор")
+async def call_operator(msg: types.Message, state: FSMContext):
+    user_id = msg.from_user.id
+
+    if is_admin(str(user_id)) or is_operator(str(user_id)):
+        await msg.answer("❌ Вы администратор или оператор. Для связи с оператором войдите как обычный пользователь.")
+        return
+
+    if is_tester(str(user_id)) and get_user_role(str(user_id)) == 'admin':
+        await msg.answer("❌ Вы в режиме оператора. Переключитесь на роль пользователя через кнопку 'Сменить роль'.")
+        return
+
+    if user_id in active_operator_dialogs:
+        await msg.answer("⚠️ У вас уже есть активный диалог с оператором.")
+        return
+
+    if user_id in active_requests:
+        await msg.answer("⚠️ Ваш запрос уже обрабатывается. Пожалуйста, ожидайте.")
+        return
+
+    if db and db.pool:
+        await db.get_or_create_user(user_id, msg.from_user.username, msg.from_user.first_name, msg.from_user.last_name)
+
+    # Только операторы (НЕ администраторы)
+    operator_ids = config('OPERATOR_IDS', '').split(',')
+    test_ids = config('TEST_IDS', '').split(',')
+
+    free_operators = []
+    for oid in operator_ids:
+        if oid and int(oid) not in active_operator_dialogs:
+            free_operators.append(int(oid))
+    for tid in test_ids:
+        if tid and tester_roles.get(tid) == 'admin' and int(tid) not in active_operator_dialogs:
+            free_operators.append(int(tid))
+
+    import uuid
+    request_id = str(uuid.uuid4())[:8]
+    active_requests[user_id] = request_id
+
+    if free_operators:
+        sent = await broadcast_request_to_free_operators(user_id, msg.from_user.full_name,
+                                                         msg.from_user.username or "нет", request_id)
+        if sent > 0:
+            await msg.answer(
+                "👨‍💼 Запрос отправлен операторам.\nОжидайте ответа.\n\nВы можете отменить запрос кнопкой ниже.",
+                reply_markup=get_cancel_operator_keyboard())
+            await state.set_state(SupportStates.waiting_for_operator)
+            return
+
+    pending_requests.append({
+        'user_id': user_id,
+        'user_name': msg.from_user.full_name,
+        'username': msg.from_user.username or "нет",
+        'timestamp': datetime.now().strftime('%H:%M:%S'),
+        'request_id': request_id
+    })
+    await msg.answer(
+        "👨‍💼 Все операторы заняты. Вы добавлены в очередь ожидания.\n\nВы можете отменить запрос кнопкой ниже.",
+        reply_markup=get_cancel_operator_keyboard())
+    await state.set_state(SupportStates.waiting_for_operator)
+
+
+@dp.callback_query(lambda c: c.data == "rating_skip")
+async def rating_skip(callback: types.CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    helped_text = data.get('helped_text', '')
+    bot_conv_id = data.get('bot_conversation_id')
+    from_menu = data.get('from_menu', False)
+    last_menu_title = data.get('last_menu_title', '')
+
+    if helped_text == "Помогло":
+        if db and db.pool:
+            if from_menu:
+                feedback_text = f"Ответ из меню на вопрос '{last_menu_title[:50]}' был полезен"
+            else:
+                feedback_text = "Помогло"
+
+            await db.save_feedback(
+                callback.from_user.id,
+                rating=None,
+                feedback_text=feedback_text,
+                conversation_id=bot_conv_id,
+                conversation_type='bot'
+            )
+
+        if from_menu:
+            knowledge_menu.reset_navigation(callback.from_user.id)
+
+        await callback.message.edit_text("👍 Спасибо за обратную связь!\n\nВозвращаю вас в главное меню.")
+        await callback.message.delete()
+        await callback.message.answer("Главное меню", reply_markup=get_main_keyboard(str(callback.from_user.id)))
+        await state.set_state(SupportStates.waiting_for_question)
+    else:
+        await callback.message.edit_text(
+            "👎 Жаль, что ответ не помог.\n\nЧто бы вы хотели сделать дальше?",
+            reply_markup=get_negative_rating_keyboard()
+        )
+    await callback.answer()
+
+
+@dp.callback_query(lambda c: c.data.startswith('rating_') and c.data.split('_')[1].isdigit())
+async def handle_rating(callback: types.CallbackQuery, state: FSMContext):
+    user_id = callback.from_user.id
+    rating_value = int(callback.data.split('_')[1])
+    data = await state.get_data()
+    helped_text = data.get('helped_text', '')
+
+    await state.update_data(rating=rating_value)
+
+    if helped_text == "Помогло":
+        await callback.message.edit_text(
+            f"✅ Спасибо за оценку {rating_value}⭐!\n\n"
+            "Хотите оставить развернутый отзыв или вернуться в главное меню?",
+            reply_markup=get_rating_options_keyboard()
+        )
+    else:
+        await callback.message.edit_text(
+            f"✅ Спасибо за честную оценку {rating_value}⭐.\n\n"
+            "Что бы вы хотели сделать дальше?",
+            reply_markup=get_negative_rating_keyboard()
+        )
+
+    await callback.answer()
+
+
+@dp.callback_query(lambda c: c.data.startswith('feedback_'))
+async def handle_feedback_callbacks(callback: types.CallbackQuery, state: FSMContext):
+    user_id = str(callback.from_user.id)
+
+    bot_conv_id = None
+    operator_conv_id = None
+    if db and db.pool:
+        bot_conv_id = await db.get_active_bot_conversation_id(int(user_id))
+        operator_conv = await db.get_active_operator_conversation(int(user_id))
+        if operator_conv:
+            operator_conv_id = operator_conv.get('id')
+
+    if callback.data == "feedback_yes":
+        await state.clear()
+        await state.update_data(
+            helped_text="Помогло",
+            bot_conversation_id=bot_conv_id,
+            operator_conversation_id=operator_conv_id,
+            rating=None
+        )
+        await callback.message.edit_text(
+            "👍 Спасибо за оценку!\n\n"
+            "Пожалуйста, оцените качество ответа по шкале от 1 до 5:",
+            reply_markup=get_rating_keyboard()
+        )
+        await state.set_state(SupportStates.waiting_for_rating)
+
+    elif callback.data == "feedback_no":
+        await state.clear()
+        await state.update_data(
+            helped_text="Не помогло",
+            bot_conversation_id=bot_conv_id,
+            operator_conversation_id=operator_conv_id,
+            rating=None
+        )
+        await callback.message.edit_text(
+            "👎 Жаль, что ответ не помог.\n\n"
+            "Пожалуйста, оцените качество ответа по шкале от 1 до 5:",
+            reply_markup=get_rating_keyboard()
+        )
+        await state.set_state(SupportStates.waiting_for_rating)
+
+    elif callback.data == "feedback_correct":
+        if is_admin(user_id) or is_tester(user_id):
+            # Получаем список интентов автоматически из базы знаний
+            intents_with_desc = nlp_components.kb.get_intents_with_descriptions()
+
+            if intents_with_desc:
+                intent_list = "✏️ **Выберите правильный интент:**\n\n"
+                for intent, desc in intents_with_desc.items():
+                    intent_list += f"• `{intent}` - {desc}\n"
+                intent_list += "\n💡 Введите название интента из списка выше:"
+            else:
+                intent_list = "✏️ Введите правильный интент:"
+
+            await callback.message.edit_text(intent_list)
+            await state.set_state(SupportStates.waiting_for_intent_correction)
+            data = await state.get_data()
+            await state.update_data(correcting_message=data.get('last_message'))
+        else:
+            await callback.message.edit_text("👍 Спасибо за оценку!")
+
+    await callback.answer()
+
+
+@dp.message(SupportStates.waiting_for_written_feedback)
+async def process_written_feedback(msg: types.Message, state: FSMContext):
+    user_feedback_text = msg.text
+    user_id = msg.from_user.id
+
+    if user_feedback_text == "◀️ В главное меню":
+        await back_to_main(msg, state)
+        return
+
+    data = await state.get_data()
+    rating = data.get('rating')
+    bot_conv_id = data.get('bot_conversation_id')
+
+    if db and db.pool:
+        await db.save_feedback(
+            user_id,
+            rating=rating,
+            feedback_text=user_feedback_text,
+            conversation_id=bot_conv_id,
+            conversation_type='bot'
+        )
+        logger.info(f"Сохранен развернутый отзыв от пользователя {user_id}: {user_feedback_text[:100]}...")
+
+    await msg.answer(
+        "✅ Спасибо за ваш развернутый отзыв! Он поможет нам стать лучше.\n\n"
+        "Возвращаю вас в главное меню.",
+        reply_markup=get_main_keyboard(str(user_id))
+    )
+    await state.set_state(SupportStates.waiting_for_question)
+
+
+@dp.callback_query(lambda c: c.data.startswith('operator_rating_') and c.data.split('_')[2].isdigit())
+async def handle_operator_rating(callback: types.CallbackQuery, state: FSMContext):
+    user_id = callback.from_user.id
+    rating_value = int(callback.data.split('_')[2])
+    data = await state.get_data()
+    conversation_id = data.get('operator_conversation_id')
+
+    await state.update_data(operator_rating=rating_value)
+
+    await callback.message.edit_text(
+        f"✅ Спасибо за оценку оператора {rating_value}⭐!\n\n"
+        "Хотите оставить развернутый отзыв или вернуться в главное меню?",
+        reply_markup=get_operator_feedback_options_keyboard()
+    )
+    await callback.answer()
+
+
+@dp.callback_query(lambda c: c.data == "operator_rating_skip")
+async def handle_operator_rating_skip(callback: types.CallbackQuery, state: FSMContext):
+    await callback.message.edit_text("👍 Спасибо за обращение!")
+    await callback.message.answer(
+        "Главное меню",
+        reply_markup=get_main_keyboard(str(callback.from_user.id))
+    )
+    await state.set_state(SupportStates.waiting_for_question)
+    await callback.answer()
+
+
+@dp.callback_query(lambda c: c.data == "operator_write_feedback")
+async def handle_operator_write_feedback(callback: types.CallbackQuery, state: FSMContext):
+    await callback.message.edit_text(
+        "📝 Пожалуйста, напишите ваш развернутый отзыв о работе оператора.\n\n"
+        "Что вам понравилось? Что можно улучшить?\n\n"
+        "Или нажмите '◀️ В главное меню' для возврата."
+    )
+    await state.set_state(SupportStates.waiting_for_operator_written_feedback)
+    await callback.answer()
+
+
+@dp.callback_query(lambda c: c.data == "operator_to_main")
+async def operator_to_main(callback: types.CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    rating = data.get('operator_rating')
+    conversation_id = data.get('operator_conversation_id')
+
+    if db and db.pool and rating:
+        await db.save_feedback(
+            callback.from_user.id,
+            rating=rating,
+            feedback_text=None,
+            conversation_id=conversation_id,
+            conversation_type='operator'
+        )
+        logger.info(f"Сохранена оценка оператора {rating}⭐ от пользователя {callback.from_user.id}")
+
+    await callback.message.delete()
+    await callback.message.answer(
+        "Главное меню",
+        reply_markup=get_main_keyboard(str(callback.from_user.id))
+    )
+    await state.set_state(SupportStates.waiting_for_question)
+    await callback.answer()
+
+
+@dp.message(SupportStates.waiting_for_operator_written_feedback)
+async def process_operator_written_feedback(msg: types.Message, state: FSMContext):
+    user_feedback_text = msg.text
+    user_id = msg.from_user.id
+
+    if user_feedback_text == "◀️ В главное меню":
+        await back_to_main(msg, state)
+        return
+
+    data = await state.get_data()
+    rating = data.get('operator_rating')
+    conversation_id = data.get('operator_conversation_id')
+
+    if db and db.pool:
+        await db.save_feedback(
+            user_id,
+            rating=rating,
+            feedback_text=user_feedback_text,
+            conversation_id=conversation_id,
+            conversation_type='operator'
+        )
+        logger.info(f"Сохранен развернутый отзыв об операторе от {user_id}: {user_feedback_text[:100]}...")
+
+    await msg.answer(
+        "✅ Спасибо за ваш развернутый отзыв! Он поможет нам стать лучше.\n\n"
+        "Возвращаю вас в главное меню.",
+        reply_markup=get_main_keyboard(str(user_id))
+    )
+    await state.set_state(SupportStates.waiting_for_question)
+
+
+@dp.callback_query(lambda c: c.data.startswith('switch_role_'))
+async def switch_role_cb(callback: types.CallbackQuery, state: FSMContext):
+    user_id = str(callback.from_user.id)
+    if not is_tester(user_id):
+        await callback.answer("❌ Доступно только тестировщикам", show_alert=True)
+        return
+    if int(user_id) in active_operator_dialogs:
+        await callback.answer("❌ Нельзя сменить роль во время диалога", show_alert=True)
+        return
+
+    new_role = 'user' if callback.data == "switch_role_user" else 'admin'
+    name = "пользователь" if new_role == 'user' else "оператор"
+    tester_roles[user_id] = new_role
+    if db and db.pool:
+        await db.update_user_role(int(user_id), new_role)
+
+    await callback.message.delete()
+    await callback.message.answer(f"✅ Роль переключена на **{name}**.", reply_markup=get_main_keyboard(user_id),
+                                  parse_mode="Markdown")
+    await state.set_state(SupportStates.waiting_for_question)
+    await callback.answer()
+
+
+@dp.message()
+async def handle_unknown(msg: types.Message, state: FSMContext):
+    await msg.answer("Пожалуйста, используйте кнопки меню.", reply_markup=get_main_keyboard(str(msg.from_user.id)))
+    await state.set_state(SupportStates.waiting_for_question)
+
+
+async def on_startup():
+    global db
+    logger.info("Запуск бота...")
+    if not await init_database():
+        logger.warning("База данных не подключена")
+    await nlp_components.initialize()
+    await bot.set_my_commands([
+        types.BotCommand(command="start", description="Запустить"),
+        types.BotCommand(command="help", description="Помощь"),
+        types.BotCommand(command="stats", description="Статистика"),
+        types.BotCommand(command="end", description="Завершить диалог"),
+    ])
+    logger.info("Бот запущен!")
+
+
+async def on_shutdown():
+    logger.info("Остановка бота...")
+    if nlp_components.initialized:
+        nlp_components.kb.save()
+    if db and db.pool:
+        await db.close()
+    await bot.session.close()
+
+
+async def main():
+    dp.startup.register(on_startup)
+    dp.shutdown.register(on_shutdown)
+    try:
+        await dp.start_polling(bot)
+    finally:
+        await on_shutdown()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+2. NLP обработчик:
+import spacy
+from typing import Dict, Optional, List
+import re
+from datetime import datetime
+
+
+class SupportBotNLP:
+    """
+    NLP обработчик для бота поддержки с ML
+    """
+
+    def __init__(self, knowledge_base, ml_classifier):
+        self.kb = knowledge_base
+        self.ml = ml_classifier
+
+        # Загрузка spaCy модели
+        try:
+            self.nlp = spacy.load("ru_core_news_sm")
+        except:
+            print("Скачиваем модель spaCy...")
+            spacy.cli.download("ru_core_news_sm")
+            self.nlp = spacy.load("ru_core_news_sm")
+
+        # Контекст пользователей
+        self.user_contexts = {}
+
+        print("✅ NLP обработчик инициализирован")
+
+    def process(self, user_id: str, message: str, forced_intent: str = None) -> Dict:
+        """
+        Основной метод обработки сообщения
+        """
+        # Получаем контекст пользователя
+        context = self._get_context(user_id)
+
+        # NLP обработка
+        doc = self.nlp(message.lower())
+
+        if forced_intent:
+            # Если интент передан принудительно (из меню), используем его
+            intent = forced_intent
+            confidence = 1.0
+            ml_result = {'intent': intent, 'confidence': 1.0}
+        else:
+            # ML предсказание интента
+            ml_result = self.ml.predict(message)
+
+            # Rule-based определение (если ML не уверен)
+            if ml_result['intent'] == 'unknown' or ml_result['confidence'] < 0.5:
+                intent = self._rule_based_intent(message)
+                confidence = 0.3
+            else:
+                intent = ml_result['intent']
+                confidence = ml_result['confidence']
+
+        # Извлечение сущностей
+        entities = self._extract_entities(doc, message)
+
+        # Получение ответа
+        response = self.kb.get_response(intent, {
+            **context,
+            'entities': entities,
+            'confidence': confidence
+        })
+
+        # Обновление контекста
+        self._update_context(user_id, intent, entities)
+
+        # Автоматическое обучение на новых примерах
+        if confidence < 0.3 and len(message.split()) > 2:
+            self._suggest_learning(message, intent)
+
+        result = {
+            'user_id': user_id,
+            'message': message,
+            'intent': intent,
+            'confidence': confidence,
+            'ml_prediction': ml_result,
+            'entities': entities,
+            'response': response,
+            'timestamp': datetime.now().isoformat()
+        }
+
+        return result
+
+    def _rule_based_intent(self, text: str) -> str:
+        """
+        Rule-based определение интента (запасной вариант)
+        """
+        text_lower = text.lower()
+
+        # Правила для геймпада
+        if any(word in text_lower for word in ['геймпад', 'джойстик', 'контроллер', 'gamepad', 'joystick']):
+            return 'peripherals_problem'
+
+        # Правила для звука
+        if any(word in text_lower for word in ['пропал звук', 'нет звука', 'звук пропал', 'нет звука в игре']):
+            if 'игр' in text_lower:
+                return 'game_problem'
+            return 'computer_problem'
+
+        # Правила для черного/синего экрана
+        if any(word in text_lower for word in ['черный экран', 'синий экран', 'экран смерти', 'синий экран смерти']):
+            return 'computer_problem'
+
+        if any(word in text_lower for word in
+               ['как пользоваться', 'инструкция', 'что умеет', 'функции', 'какие команды', 'что ты умеешь',
+                'как использовать', 'как работать', 'для чего бот']):
+            return 'how_to_use_bot'
+
+            # Правила для call_operator
+        if any(word in text_lower for word in ['администратор', 'оператор', 'позови', 'вызови', 'человек', 'помощь']):
+            return 'call_operator'
+
+        # Правила для продления времени
+        if any(word in text_lower for word in
+               ['продлить', 'добавить время', 'увеличить время', 'дольше играть', 'продлите']):
+            return 'payment_issue'
+
+        # Правила для вопроса о цене
+        if any(word in text_lower for word in ['сколько стоит', 'цена', 'стоимость', 'почем', 'тариф', 'цена часа']):
+            return 'payment_issue'
+
+        # Простые правила
+        if any(word in text_lower for word in ['пароль', 'войти', 'логин', 'доступ']):
+            return 'password_reset'
+        elif any(word in text_lower for word in ['оплат', 'карт', 'деньг', 'руб']):
+            return 'payment_issue'
+        elif any(word in text_lower for word in ['привет', 'здравствуй', 'добрый']):
+            return 'greeting'
+        elif any(word in text_lower for word in ['ошибк', 'не работ', 'глюч', 'завис']):
+            return 'technical_issue'
+
+        return 'unknown'
+
+    def _extract_entities(self, doc, text: str) -> Dict:
+        """
+        Извлечение сущностей из текста
+        """
+        entities = {
+            'emails': re.findall(r'[\w\.-]+@[\w\.-]+\.\w+', text),
+            'phones': re.findall(r'\+?7[-\s]?\(?\d{3}\)?[-\s]?\d{3}[-\s]?\d{2}[-\s]?\d{2}', text),
+            'named_entities': [],
+            'keywords': []
+        }
+
+        # Именованные сущности через spaCy
+        for ent in doc.ents:
+            entities['named_entities'].append({
+                'text': ent.text,
+                'label': ent.label_
+            })
+
+        # Ключевые слова (существительные и глаголы)
+        for token in doc:
+            if token.pos_ in ['NOUN', 'VERB'] and not token.is_stop:
+                entities['keywords'].append(token.lemma_)
+
+        return entities
+
+    def _get_context(self, user_id: str) -> Dict:
+        """Получение контекста пользователя"""
+        if user_id not in self.user_contexts:
+            self.user_contexts[user_id] = {
+                'first_seen': datetime.now().isoformat(),
+                'message_count': 0,
+                'last_intent': None,
+                'intent_history': [],
+                'entities_history': []
+            }
+
+        return self.user_contexts[user_id]
+
+    def _update_context(self, user_id: str, intent: str, entities: Dict):
+        """Обновление контекста"""
+        context = self.user_contexts[user_id]
+        context['message_count'] += 1
+        context['last_intent'] = intent
+        context['intent_history'].append({
+            'intent': intent,
+            'timestamp': datetime.now().isoformat()
+        })
+        context['entities_history'].append(entities)
+
+        # Ограничиваем историю
+        if len(context['intent_history']) > 10:
+            context['intent_history'] = context['intent_history'][-10:]
+            context['entities_history'] = context['entities_history'][-10:]
+
+    def _suggest_learning(self, message: str, detected_intent: str):
+        """
+        Предложение добавить пример в базу знаний
+        """
+        print(f"\n📝 Предложение для обучения:")
+        print(f"   Текст: '{message}'")
+        print(f"   Определен как: '{detected_intent}'")
+        print("   Хотите добавить в базу знаний? (y/n)")
+
+        # Здесь может быть интеграция с интерфейсом оператора
+        # В реальном боте можно сохранять в отдельную таблицу для ревью
+
+    def feedback(self, user_id: str, was_helpful: bool, corrected_intent: str = None):
+        """
+        Обратная связь от пользователя для улучшения модели
+        """
+        context = self._get_context(user_id)
+        last_message = context.get('last_message')
+
+        if corrected_intent and last_message:
+            # Добавляем исправленный пример в базу знаний
+            self.kb.add_example(
+                text=last_message,
+                intent=corrected_intent,
+                language='ru'
+            )
+            print(f"✅ Пример добавлен с интентом '{corrected_intent}'")
+
+            # Переобучаем модель если накопилось достаточно новых данных
+            if len(self.kb.intents_data) % 20 == 0:  # Каждые 20 новых примеров
+                print("🔄 Переобучение модели...")
+                self.ml.train()
+
+    def get_user_summary(self, user_id: str) -> Dict:
+        """Получение сводки по пользователю"""
+        context = self._get_context(user_id)
+
+        return {
+            'user_id': user_id,
+            'messages_count': context['message_count'],
+            'common_intents': self._most_common(context['intent_history'], 'intent'),
+            'session_duration': str(datetime.now() - datetime.fromisoformat(context['first_seen'])),
+            'needs_operator': context['message_count'] > 5 and context['last_intent'] == 'unknown'
+        }
+
+    def _most_common(self, history: List, key: str):
+        """Поиск самого частого значения в истории"""
+        from collections import Counter
+        values = [item[key] for item in history if key in item]
+        return Counter(values).most_common(1)[0][0] if values else None
+3. Управление базой знаний:
+import json
+import yaml
+from pathlib import Path
+from datetime import datetime
+from typing import Dict, List, Optional, Any
+
+
+class KnowledgeBase:
+    """
+    Управление базой знаний с поддержкой ML
+    """
+
+    def __init__(self, base_path: str = "knowledge_base"):
+        self.base_path = Path(base_path)
+        self.intents_data = []
+        self.responses = {}
+        self.synonyms = {}
+        self.metadata = {}
+
+        self.load()
+
+    def load(self):
+        """Загрузка всех данных"""
+        # Загрузка ML данных (intents.jsonl)
+        intents_file = self.base_path / "intents.jsonl"
+        if intents_file.exists():
+            try:
+                with open(intents_file, 'r', encoding='utf-8') as f:
+                    self.intents_data = [json.loads(line) for line in f if line.strip()]
+                print(f"✅ Загружено {len(self.intents_data)} примеров из intents.jsonl")
+            except Exception as e:
+                print(f"❌ Ошибка загрузки intents.jsonl: {e}")
+                self.intents_data = []
+        else:
+            print(f"⚠️ Файл {intents_file} не найден")
+            self.intents_data = []
+
+        # Загрузка ответов (responses.json)
+        responses_file = self.base_path / "responses.json"
+        if responses_file.exists():
+            try:
+                with open(responses_file, 'r', encoding='utf-8') as f:
+                    self.responses = json.load(f)
+                print(f"✅ Загружены ответы из responses.json")
+            except Exception as e:
+                print(f"❌ Ошибка загрузки responses.json: {e}")
+                self.responses = {}
+        else:
+            print(f"⚠️ Файл {responses_file} не найден")
+            self.responses = {}
+
+        # Загрузка синонимов (synonyms.yaml)
+        synonyms_file = self.base_path / "synonyms.yaml"
+        if synonyms_file.exists():
+            try:
+                with open(synonyms_file, 'r', encoding='utf-8') as f:
+                    self.synonyms = yaml.safe_load(f) or {}
+                print(f"✅ Загружены синонимы из synonyms.yaml")
+            except Exception as e:
+                print(f"❌ Ошибка загрузки synonyms.yaml: {e}")
+                self.synonyms = {}
+
+        # Загрузка метаданных (metadata.yaml)
+        metadata_file = self.base_path / "metadata.yaml"
+        if metadata_file.exists():
+            try:
+                with open(metadata_file, 'r', encoding='utf-8') as f:
+                    content = f.read()
+                    # Очищаем от numpy-специфичных тегов
+                    content = content.replace('!!python/object/apply:numpy.core.multiarray.scalar', '')
+                    content = content.replace('tag:yaml.org,2002:python/object/apply:numpy.core.multiarray.scalar', '')
+                    self.metadata = yaml.safe_load(content) or {}
+                print(f"✅ Загружены метаданные из metadata.yaml")
+            except Exception as e:
+                print(f"❌ Ошибка загрузки metadata.yaml: {e}")
+                # Создаем новые метаданные
+                self.metadata = self._create_default_metadata()
+        else:
+            print(f"⚠️ Файл {metadata_file} не найден. Создаю новый.")
+            self.metadata = self._create_default_metadata()
+
+    def _create_default_metadata(self) -> Dict:
+        """Создание метаданных по умолчанию"""
+        return {
+            'version': '1.0.0',
+            'created': datetime.now().isoformat(),
+            'last_updated': datetime.now().isoformat(),
+            'total_examples': len(self.intents_data),
+            'intents': [],
+            'languages': ['ru'],
+            'accuracy': 0.0,
+            'last_trained': None,
+            'model_type': 'RandomForestClassifier'
+        }
+
+    def save(self):
+        """Сохранение всех данных"""
+        self.base_path.mkdir(exist_ok=True)
+
+        # Сохранение ML данных
+        intents_file = self.base_path / "intents.jsonl"
+        try:
+            with open(intents_file, 'w', encoding='utf-8') as f:
+                for item in self.intents_data:
+                    # Убираем возможные numpy типы
+                    item_clean = self._clean_numpy_types(item)
+                    f.write(json.dumps(item_clean, ensure_ascii=False) + '\n')
+            print(f"✅ Сохранено {len(self.intents_data)} примеров в intents.jsonl")
+        except Exception as e:
+            print(f"❌ Ошибка сохранения intents.jsonl: {e}")
+
+        # Сохранение ответов
+        responses_file = self.base_path / "responses.json"
+        try:
+            with open(responses_file, 'w', encoding='utf-8') as f:
+                json.dump(self.responses, f, ensure_ascii=False, indent=2)
+            print(f"✅ Сохранены ответы в responses.json")
+        except Exception as e:
+            print(f"❌ Ошибка сохранения responses.json: {e}")
+
+        # Сохранение синонимов
+        synonyms_file = self.base_path / "synonyms.yaml"
+        if self.synonyms:
+            try:
+                with open(synonyms_file, 'w', encoding='utf-8') as f:
+                    yaml.dump(self.synonyms, f, allow_unicode=True, default_flow_style=False)
+                print(f"✅ Сохранены синонимы в synonyms.yaml")
+            except Exception as e:
+                print(f"❌ Ошибка сохранения synonyms.yaml: {e}")
+
+        # Обновление метаданных
+        self.metadata['last_updated'] = datetime.now().isoformat()
+        self.metadata['total_examples'] = len(self.intents_data)
+
+        metadata_file = self.base_path / "metadata.yaml"
+        try:
+            with open(metadata_file, 'w', encoding='utf-8') as f:
+                yaml.dump(self.metadata, f, allow_unicode=True, default_flow_style=False)
+            print(f"✅ Сохранены метаданные в metadata.yaml")
+        except Exception as e:
+            print(f"❌ Ошибка сохранения metadata.yaml: {e}")
+
+    def _clean_numpy_types(self, obj):
+        """Очистка объекта от numpy типов данных"""
+        if isinstance(obj, dict):
+            return {k: self._clean_numpy_types(v) for k, v in obj.items()}
+        elif isinstance(obj, list):
+            return [self._clean_numpy_types(item) for item in obj]
+        elif hasattr(obj, 'item'):  # numpy type
+            return obj.item()
+        elif isinstance(obj, (np.integer, np.floating)):
+            return obj.item()
+        elif isinstance(obj, np.ndarray):
+            return obj.tolist()
+        else:
+            return obj
+
+    def add_example(self, text: str, intent: str, entities: Dict = None, language: str = 'ru'):
+        """
+        Добавление нового примера в базу знаний (для ML)
+        """
+        example = {
+            'text': text.lower(),
+            'intent': intent,
+            'entities': entities or {},
+            'language': language,
+            'difficulty': self._estimate_difficulty(text),
+            'timestamp': datetime.now().isoformat()
+        }
+
+        self.intents_data.append(example)
+        self.save()
+
+        print(f"✅ Добавлен пример: '{text}' -> {intent}")
+        return example
+
+    def _estimate_difficulty(self, text: str) -> str:
+        """Оценка сложности примера"""
+        length = len(text.split())
+        if length < 3:
+            return 'easy'
+        elif length < 6:
+            return 'medium'
+        else:
+            return 'hard'
+
+    def get_training_data(self) -> tuple:
+        """
+        Получение данных для обучения ML модели
+        Returns: (texts, labels)
+        """
+        texts = [item['text'] for item in self.intents_data]
+        labels = [item['intent'] for item in self.intents_data]
+        return texts, labels
+
+    def get_response(self, intent: str, context: Dict = None) -> str:
+        """
+        Получение ответа для интента с учетом контекста
+        """
+        import random
+
+        if context is None:
+            context = {}
+
+        intent_data = self.responses.get('intents', {}).get(intent)
+        if not intent_data:
+            return self._get_fallback_response()
+
+        # Поиск подходящего шаблона
+        templates = intent_data.get('templates', [])
+        for template in templates:
+            conditions = template.get('conditions', {})
+            if self._check_conditions(conditions, context):
+                return template['text']
+
+        # Если нет подходящего, берем первый или fallback
+        return templates[0]['text'] if templates else intent_data.get('fallback', self._get_fallback_response())
+
+    def _check_conditions(self, conditions: Dict, context: Dict) -> bool:
+        """Проверка условий для выбора ответа"""
+        for key, value in conditions.items():
+            if context.get(key) != value:
+                return False
+        return True
+
+    def _get_fallback_response(self) -> str:
+        """Получение fallback ответа"""
+        import random
+        unknown = self.responses.get('unknown', {})
+        templates = unknown.get('templates', [])
+        return random.choice(templates) if templates else "Я вас не понял"
+
+    def expand_with_synonyms(self):
+        """
+        Расширение базы знаний с помощью синонимов (ML augmentation)
+        """
+        new_examples = []
+
+        for example in self.intents_data:
+            text = example['text']
+            intent = example['intent']
+
+            # Применяем синонимы к каждому слову
+            words = text.split()
+            for word_idx, word in enumerate(words):
+                if word in self.synonyms:
+                    for synonym in self.synonyms[word]:
+                        new_words = words.copy()
+                        new_words[word_idx] = synonym
+                        new_text = ' '.join(new_words)
+
+                        new_examples.append({
+                            'text': new_text,
+                            'intent': intent,
+                            'entities': example['entities'],
+                            'language': example['language'],
+                            'difficulty': 'easy',
+                            'timestamp': datetime.now().isoformat(),
+                            'augmented': True
+                        })
+
+        # Добавляем новые примеры
+        self.intents_data.extend(new_examples)
+        self.save()
+        print(f"📊 База знаний расширена: +{len(new_examples)} примеров")
+
+    def get_statistics(self) -> Dict:
+        """Получение статистики по базе знаний"""
+        from collections import Counter
+
+        stats = {
+            'total_examples': len(self.intents_data),
+            'intents_distribution': {},
+            'languages': {},
+            'difficulty': {'easy': 0, 'medium': 0, 'hard': 0},
+            'augmented': 0
+        }
+
+        for item in self.intents_data:
+            # Распределение по интентам
+            intent = item['intent']
+            stats['intents_distribution'][intent] = stats['intents_distribution'].get(intent, 0) + 1
+
+            # Языки
+            lang = item.get('language', 'ru')
+            stats['languages'][lang] = stats['languages'].get(lang, 0) + 1
+
+            # Сложность
+            difficulty = item.get('difficulty', 'medium')
+            stats['difficulty'][difficulty] = stats['difficulty'].get(difficulty, 0) + 1
+
+            # Аугментированные
+            if item.get('augmented'):
+                stats['augmented'] += 1
+
+        return stats
+
+    def get_all_intents(self) -> List[str]:
+        """
+        Получить список всех уникальных интентов из базы знаний
+        """
+        intents = set()
+        for item in self.intents_data:
+            if 'intent' in item:
+                intents.add(item['intent'])
+        return sorted(list(intents))
+
+    def get_intents_with_descriptions(self) -> Dict[str, str]:
+        """
+        Получить словарь интентов с их описанием из responses.json
+        """
+        descriptions = {}
+        intents_data = self.responses.get('intents', {})
+
+        # Описания по умолчанию для интентов, которых нет в responses.json
+        default_descriptions = {
+            'password_reset': 'Восстановление/сброс пароля',
+            'payment_issue': 'Проблемы с оплатой',
+            'greeting': 'Приветствие',
+            'technical_issue': 'Технические проблемы',
+            'computer_blocked': 'Компьютер заблокирован',
+            'time_not_added': 'Время не добавилось после оплаты',
+            'double_charge': 'Двойное списание средств',
+            'computer_problem': 'Проблемы с компьютером',
+            'peripherals_problem': 'Проблемы с периферией',
+            'internet_problem': 'Проблемы с интернетом',
+            'game_problem': 'Проблемы с играми',
+            'how_to_use_bot': 'Как пользоваться ботом',
+            'call_operator': 'Вызов администратора'
+        }
+
+        for intent in self.get_all_intents():
+            # Пытаемся получить описание из learning_keywords или создаем из default
+            intent_data = intents_data.get(intent, {})
+            learning_keywords = intent_data.get('learning_keywords', [])
+
+            if learning_keywords:
+                # Используем первый ключевой словарь как описание
+                description = learning_keywords[0].capitalize()
+            elif intent in default_descriptions:
+                description = default_descriptions[intent]
+            else:
+                description = intent.replace('_', ' ').capitalize()
+
+            descriptions[intent] = description
+
+        return descriptions
+
+# Добавляем импорт numpy в начало файла
+import numpy as np
+4. Классификатор интентов:
+import joblib
+import numpy as np
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.model_selection import train_test_split
+from sklearn.metrics import classification_report
+import matplotlib.pyplot as plt
+from pathlib import Path
+from datetime import datetime
+
+
+class IntentClassifier:
+    """
+    ML классификатор интентов с возможностью переобучения
+    """
+
+    def __init__(self, knowledge_base):
+        self.kb = knowledge_base
+        self.vectorizer = TfidfVectorizer(
+            max_features=1000,
+            ngram_range=(1, 3),
+            analyzer='char_wb'  # Учитывает русские слова
+        )
+        self.classifier = RandomForestClassifier(
+            n_estimators=100,
+            max_depth=10,
+            random_state=42
+        )
+        self.is_trained = False
+        self.models_path = Path("models")
+        self.models_path.mkdir(exist_ok=True)
+
+
+    def train(self, test_size=0.2):
+        """
+        Обучение модели на данных из базы знаний
+        """
+        print("🚀 Начало обучения ML модели...")
+
+        # Получаем данные
+        texts, labels = self.kb.get_training_data()
+
+        if len(texts) < 10:
+            print("⚠️ Недостаточно данных для обучения. Нужно минимум 10 примеров.")
+            return False
+
+        # Разделение на train/test
+        X_train, X_test, y_train, y_test = train_test_split(
+            texts, labels, test_size=test_size, random_state=42, stratify=labels
+        )
+
+        # Векторизация
+        X_train_vec = self.vectorizer.fit_transform(X_train)
+        X_test_vec = self.vectorizer.transform(X_test)
+
+        # Обучение
+        self.classifier.fit(X_train_vec, y_train)
+
+        # Оценка
+        train_score = self.classifier.score(X_train_vec, y_train)
+        test_score = self.classifier.score(X_test_vec, y_test)
+
+        print(f"✅ Точность на train: {train_score:.3f}")
+        print(f"✅ Точность на test: {test_score:.3f}")
+
+        # Детальный отчет
+        y_pred = self.classifier.predict(X_test_vec)
+        print("\n📊 Отчет по классификации:")
+        print(classification_report(y_test, y_pred))
+
+        self.is_trained = True
+        self._save_model()
+
+        # Обновляем метаданные
+        self.kb.metadata['last_trained'] = datetime.now().isoformat()
+        self.kb.metadata['accuracy'] = test_score
+        self.kb.save()
+
+        return True
+
+    def predict(self, text: str, threshold: float = 0.3) -> dict:
+        """
+        Предсказание интента с уверенностью
+        """
+        if not self.is_trained:
+            return {'intent': 'unknown', 'confidence': 0.0}
+
+        # Векторизация
+        text_vec = self.vectorizer.transform([text])
+
+        # Предсказание вероятностей
+        proba = self.classifier.predict_proba(text_vec)[0]
+        max_proba = np.max(proba)
+
+        if max_proba < threshold:
+            return {'intent': 'unknown', 'confidence': float(max_proba)}
+
+        # Получаем интент
+        intent_idx = np.argmax(proba)
+        intent = self.classifier.classes_[intent_idx]
+
+        return {
+            'intent': intent,
+            'confidence': float(max_proba),
+            'probabilities': dict(zip(self.classifier.classes_, proba))
+        }
+
+    def _save_model(self):
+        """Сохранение модели"""
+        joblib.dump(self.classifier, self.models_path / 'intent_classifier.pkl')
+        joblib.dump(self.vectorizer, self.models_path / 'vectorizer.pkl')
+        print("💾 Модель сохранена")
+
+    def load_model(self):
+        """Загрузка модели"""
+        try:
+            self.classifier = joblib.load(self.models_path / 'intent_classifier.pkl')
+            self.vectorizer = joblib.load(self.models_path / 'vectorizer.pkl')
+            self.is_trained = True
+            print("✅ Модель загружена")
+            return True
+        except:
+            print("⚠️ Модель не найдена")
+            return False
+
+    def get_feature_importance(self, top_n=10):
+        """
+        Анализ важности признаков (слов)
+        """
+        feature_names = self.vectorizer.get_feature_names_out()
+        importances = self.classifier.feature_importances_
+
+        # Топ признаков
+        top_indices = np.argsort(importances)[-top_n:][::-1]
+
+        features = []
+        for idx in top_indices:
+            features.append({
+                'word': feature_names[idx],
+                'importance': importances[idx]
+            })
+
+        return features
+5. Обработчик иерархического меню:
+# knowledge_menu.py
+import json
+import logging
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+from dataclasses import dataclass, field
+from enum import Enum
+
+logger = logging.getLogger(__name__)
+
+
+class MenuNodeType(Enum):
+    CATEGORY = "category"
+    SUB_CATEGORY = "sub_category"
+    QUESTION = "question"
+
+
+@dataclass
+class MenuNode:
+    """Узел меню"""
+    id: str
+    title: str
+    node_type: MenuNodeType
+    parent_id: Optional[str] = None
+    intent: Optional[str] = None
+    custom_response: Optional[str] = None
+    children: List['MenuNode'] = field(default_factory=list)
+    order: int = 0
+
+    def to_dict(self) -> dict:
+        result = {
+            'id': self.id,
+            'title': self.title,
+            'type': self.node_type.value,
+            'order': self.order
+        }
+        if self.intent:
+            result['intent'] = self.intent
+        if self.custom_response:
+            result['custom_response'] = self.custom_response
+        if self.children:
+            result['children'] = [child.to_dict() for child in sorted(self.children, key=lambda x: x.order)]
+        return result
+
+
+class KnowledgeMenu:
+    """Иерархическое меню базы знаний"""
+
+    def __init__(self, menu_file: str = "support_bot/menu_structure.json"):
+        self.menu_file = Path(menu_file)
+        self.nodes: Dict[str, MenuNode] = {}
+        self.root_nodes: List[MenuNode] = []
+        self.current_path: Dict[int, List[str]] = {}
+        self._load_menu()
+
+    def _load_menu(self):
+        """Загрузка структуры меню из JSON файла"""
+        if self.menu_file.exists():
+            try:
+                with open(self.menu_file, 'r', encoding='utf-8') as f:
+                    data = json.load(f)
+                    self._build_tree(data)
+                logger.info(f"Загружено меню из {self.menu_file}: {len(self.nodes)} узлов")
+            except Exception as e:
+                logger.error(f"Ошибка загрузки меню: {e}")
+                self._create_default_structure()
+        else:
+            logger.info("Файл меню не найден, создаем структуру по умолчанию")
+            self._create_default_structure()
+            self.save_menu()
+
+    def _create_default_structure(self):
+        """Создание структуры меню по умолчанию"""
+        default_structure = {
+            "root": [
+                {
+                    "id": "how_to_use",
+                    "title": "🤖 Как пользоваться ботом",
+                    "type": "question",
+                    "order": 0,
+                    "custom_response": "**Как пользоваться ботом**\n\n**Основные возможности:**\n\n1️⃣ **❓ Задать вопрос**\n   - Нажмите кнопку и опишите проблему\n   - Бот найдет ответ в базе знаний\n   - Оцените полезность ответа\n\n2️⃣ **📚 Частые вопросы**\n   - Готовые ответы на популярные вопросы\n   - Просто выберите тему и подтему\n   - Получите подробную инструкцию\n\n3️⃣ **👨‍💼 Оператор**\n   - Связь с живым оператором\n   - Оператор ответит в чате\n   - Можно завершить диалог кнопкой\n\n4️⃣ **📝 Оставить отзыв**\n   - Оцените работу бота\n   - Напишите ваши пожелания\n   - Помогите нам стать лучше\n\n5️⃣ **📊 Статистика**\n   - Доступна администраторам\n   - Просмотр отзывов и метрик\n\n💡 **Советы:**\n• Используйте кнопки меню для навигации\n• Формулируйте вопросы четко\n• Ставьте оценки - это помогает улучшать ответы\n• Оператор доступен в рабочее время"
+                },
+                {
+                    "id": "account",
+                    "title": "🔐 Аккаунт и доступ",
+                    "type": "category",
+                    "order": 1,
+                    "children": [
+                        {
+                            "id": "password_issues",
+                            "title": "🔑 Проблемы с паролем",
+                            "type": "sub_category",
+                            "order": 1,
+                            "children": [
+                                {
+                                    "id": "forgot_password",
+                                    "title": "❓ Забыл пароль",
+                                    "type": "question",
+                                    "intent": "password_reset",
+                                    "order": 1
+                                },
+                                {
+                                    "id": "cant_login",
+                                    "title": "🚪 Не могу войти в систему",
+                                    "type": "question",
+                                    "intent": "password_reset",
+                                    "order": 2
+                                },
+                                {
+                                    "id": "change_password",
+                                    "title": "🔄 Как сменить пароль",
+                                    "type": "question",
+                                    "intent": "password_reset",
+                                    "order": 3
+                                },
+                                {
+                                    "id": "blocked_computer",
+                                    "title": "🔒 Компьютер заблокирован",
+                                    "type": "question",
+                                    "intent": "password_reset",
+                                    "order": 4
+                                }
+                            ]
+                        },
+                        {
+                            "id": "access_issues",
+                            "title": "🔓 Проблемы с доступом",
+                            "type": "sub_category",
+                            "order": 2,
+                            "children": [
+                                {
+                                    "id": "recover_access",
+                                    "title": "♻️ Восстановить доступ",
+                                    "type": "question",
+                                    "intent": "password_reset",
+                                    "order": 1
+                                }
+                            ]
+                        }
+                    ]
+                },
+                {
+                    "id": "payments",
+                    "title": "💰 Платежи и оплата",
+                    "type": "category",
+                    "order": 2,
+                    "children": [
+                        {
+                            "id": "payment_failed",
+                            "title": "💳 Не проходит оплата",
+                            "type": "sub_category",
+                            "order": 1,
+                            "children": [
+                                {
+                                    "id": "payment_not_working",
+                                    "title": "❌ Оплата не проходит",
+                                    "type": "question",
+                                    "intent": "payment_issue",
+                                    "order": 1
+                                },
+                                {
+                                    "id": "payment_by_card",
+                                    "title": "💳 Оплата картой",
+                                    "type": "question",
+                                    "intent": "payment_issue",
+                                    "order": 2
+                                }
+                            ]
+                        },
+                        {
+                            "id": "double_charge",
+                            "title": "🔄 Двойное списание",
+                            "type": "sub_category",
+                            "order": 2,
+                            "children": [
+                                {
+                                    "id": "double_payment",
+                                    "title": "💰 Деньги списались дважды",
+                                    "type": "question",
+                                    "intent": "payment_issue",
+                                    "order": 1
+                                }
+                            ]
+                        },
+                        {
+                            "id": "time_not_added",
+                            "title": "⏰ Время не добавилось",
+                            "type": "sub_category",
+                            "order": 3,
+                            "children": [
+                                {
+                                    "id": "paid_no_time",
+                                    "title": "💸 Оплатил, но время не пришло",
+                                    "type": "question",
+                                    "intent": "payment_issue",
+                                    "order": 1
+                                },
+                                {
+                                    "id": "price_info",
+                                    "title": "💰 Стоимость услуг",
+                                    "type": "question",
+                                    "intent": "payment_issue",
+                                    "order": 2
+                                }
+                            ]
+                        }
+                    ]
+                },
+                {
+                    "id": "technical",
+                    "title": "🛠️ Технические проблемы",
+                    "type": "category",
+                    "order": 3,
+                    "children": [
+                        {
+                            "id": "computer_issues",
+                            "title": "💻 Проблемы с компьютером",
+                            "type": "sub_category",
+                            "order": 1,
+                            "children": [
+                                {
+                                    "id": "computer_freeze",
+                                    "title": "❄️ Компьютер завис",
+                                    "type": "question",
+                                    "intent": "technical_issue",
+                                    "order": 1
+                                },
+                                {
+                                    "id": "computer_slow",
+                                    "title": "🐌 Компьютер тормозит",
+                                    "type": "question",
+                                    "intent": "technical_issue",
+                                    "order": 2
+                                },
+                                {
+                                    "id": "black_screen",
+                                    "title": "⬛ Черный экран",
+                                    "type": "question",
+                                    "intent": "technical_issue",
+                                    "order": 3
+                                }
+                            ]
+                        },
+                        {
+                            "id": "peripherals",
+                            "title": "🖱️ Периферия",
+                            "type": "sub_category",
+                            "order": 2,
+                            "children": [
+                                {
+                                    "id": "keyboard_issue",
+                                    "title": "⌨️ Клавиатура не работает",
+                                    "type": "question",
+                                    "intent": "technical_issue",
+                                    "order": 1
+                                },
+                                {
+                                    "id": "mouse_issue",
+                                    "title": "🖱️ Мышь не работает",
+                                    "type": "question",
+                                    "intent": "technical_issue",
+                                    "order": 2
+                                }
+                            ]
+                        },
+                        {
+                            "id": "internet_issues",
+                            "title": "🌐 Интернет",
+                            "type": "sub_category",
+                            "order": 3,
+                            "children": [
+                                {
+                                    "id": "no_internet",
+                                    "title": "📡 Нет интернета",
+                                    "type": "question",
+                                    "intent": "technical_issue",
+                                    "order": 1
+                                },
+                                {
+                                    "id": "slow_internet",
+                                    "title": "🐢 Медленный интернет",
+                                    "type": "question",
+                                    "intent": "technical_issue",
+                                    "order": 2
+                                }
+                            ]
+                        },
+                        {
+                            "id": "game_issues",
+                            "title": "🎮 Проблемы с играми",
+                            "type": "sub_category",
+                            "order": 4,
+                            "children": [
+                                {
+                                    "id": "game_crash",
+                                    "title": "💥 Игра вылетает",
+                                    "type": "question",
+                                    "intent": "technical_issue",
+                                    "order": 1
+                                },
+                                {
+                                    "id": "game_not_start",
+                                    "title": "🚫 Игра не запускается",
+                                    "type": "question",
+                                    "intent": "technical_issue",
+                                    "order": 2
+                                }
+                            ]
+                        }
+                    ]
+                },
+                {
+                    "id": "other",
+                    "title": "❓ Другие вопросы",
+                    "type": "category",
+                    "order": 4,
+                    "children": [
+                        {
+                            "id": "how_to_use_bot",
+                            "title": "🤖 Как пользоваться ботом",
+                            "type": "question",
+                            "order": 0,
+                            "custom_response": "🤖 **Как пользоваться ботом**\n\n**Основные возможности:**\n\n1️⃣ **❓ Задать вопрос**\n   - Нажмите кнопку и опишите проблему\n   - Бот найдет ответ в базе знаний\n   - Оцените полезность ответа\n\n2️⃣ **📚 Частые вопросы**\n   - Готовые ответы на популярные вопросы\n   - Просто выберите тему и подтему\n   - Получите подробную инструкцию\n\n3️⃣ **👨‍💼 Оператор**\n   - Связь с живым оператором\n   - Оператор ответит в чате\n   - Можно завершить диалог кнопкой\n\n4️⃣ **📝 Оставить отзыв**\n   - Оцените работу бота\n   - Напишите ваши пожелания\n   - Помогите нам стать лучше\n\n💡 **Советы:**\n• Используйте кнопки меню для навигации\n• Формулируйте вопросы четко\n• Ставьте оценки - это помогает улучшать ответы\n• Оператор доступен 24/7\n\n📞 **Экстренная помощь:**\n• Нажмите '👨‍💼 Оператор' для срочной связи\n• Или обратитесь к администратору в клубе"
+                        },
+                        {
+                            "id": "contact_support",
+                            "title": "📞 Связаться с поддержкой",
+                            "type": "question",
+                            "order": 1,
+                            "custom_response": "📞 **Связь с поддержкой**\n\n**Способы связи:**\n\n1. **Чат с оператором**\n   → Нажмите кнопку '👨‍💼 Оператор' в главном меню\n   → Опишите проблему\n   → Оператор ответит в течение 5 минут\n\n2. **Телефон**\n   → +7 (XXX) XXX-XX-XX\n   → Работаем круглосуточно\n\n3. **Email**\n   → support@club.ru\n   → Ответ в течение 24 часов\n\n4. **Лично в клубе**\n   → Обратитесь к администратору\n   → Решим проблему на месте\n\n🕐 **Время работы операторов:** 24/7\n\n⚡ **Срочные вопросы?** Используйте телефон или обратитесь к администратору в клубе."
+                        },
+                        {
+                            "id": "feedback",
+                            "title": "📝 Оставить отзыв",
+                            "type": "question",
+                            "order": 2,
+                            "custom_response": "📝 **Как оставить отзыв**\n\n1. Нажмите кнопку '📝 Оставить отзыв' в главном меню\n2. Оцените работу бота звездами от 1 до 5\n3. Напишите ваш развернутый отзыв\n4. Нажмите отправить\n\n**Что можно написать:**\n• Понравился ли ответ\n• Что можно улучшить\n• Каких ответов не хватает\n• Ваши предложения\n\nВаше мнение поможет нам стать лучше! 🙏"
+                        },
+                        {
+                            "id": "greeting",
+                            "title": "👋 Просто поздороваться",
+                            "type": "question",
+                            "intent": "greeting",
+                            "order": 3
+                        }
+                    ]
+                }
+            ]
+        }
+        self._build_tree(default_structure)
+
+    def _build_tree(self, data: Dict):
+        """Построение дерева узлов из JSON"""
+        self.nodes.clear()
+        self.root_nodes.clear()
+
+        def add_node(node_data: Dict, parent_id: Optional[str] = None):
+            node_id = node_data['id']
+            node_type = MenuNodeType(node_data['type'])
+
+            node = MenuNode(
+                id=node_id,
+                title=node_data['title'],
+                node_type=node_type,
+                parent_id=parent_id,
+                intent=node_data.get('intent'),
+                custom_response=node_data.get('custom_response'),
+                order=node_data.get('order', 0)
+            )
+
+            self.nodes[node_id] = node
+
+            for child_data in node_data.get('children', []):
+                child_node = add_node(child_data, node_id)
+                node.children.append(child_node)
+
+            node.children.sort(key=lambda x: x.order)
+            return node
+
+        for root_item in data.get('root', []):
+            root_node = add_node(root_item)
+            self.root_nodes.append(root_node)
+
+        self.root_nodes.sort(key=lambda x: x.order)
+        logger.info(f"Построено дерево меню: {len(self.nodes)} узлов, {len(self.root_nodes)} корневых категорий")
+
+    def save_menu(self):
+        """Сохранение структуры меню в файл"""
+        try:
+            self.menu_file.parent.mkdir(parents=True, exist_ok=True)
+            data = {'root': [node.to_dict() for node in self.root_nodes]}
+            with open(self.menu_file, 'w', encoding='utf-8') as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+            logger.info(f"Меню сохранено в {self.menu_file}")
+        except Exception as e:
+            logger.error(f"Ошибка сохранения меню: {e}")
+
+    def get_node(self, node_id: str) -> Optional[MenuNode]:
+        return self.nodes.get(node_id)
+
+    def get_children(self, node_id: str) -> List[MenuNode]:
+        node = self.get_node(node_id)
+        return node.children if node else []
+
+    def get_parent(self, node_id: str) -> Optional[MenuNode]:
+        node = self.get_node(node_id)
+        if node and node.parent_id:
+            return self.get_node(node.parent_id)
+        return None
+
+    def get_root_menu(self) -> List[MenuNode]:
+        return self.root_nodes
+
+    def start_navigation(self, user_id: int):
+        self.current_path[user_id] = []
+
+    def get_current_nodes(self, user_id: int) -> List[MenuNode]:
+        current_path = self.current_path.get(user_id, [])
+        if not current_path:
+            return self.root_nodes
+        current_node = self.get_node(current_path[-1])
+        if current_node and current_node.node_type in [MenuNodeType.CATEGORY, MenuNodeType.SUB_CATEGORY]:
+            return current_node.children
+        return []
+
+    def is_at_root(self, user_id: int) -> bool:
+        return len(self.current_path.get(user_id, [])) == 0
+
+    def navigate_to(self, user_id: int, node_id: str) -> Tuple[Optional[MenuNode], bool]:
+        target_node = self.get_node(node_id)
+        if not target_node:
+            return None, False
+
+        current_path = self.current_path.get(user_id, [])
+
+        if len(current_path) == 0:
+            if any(root.id == node_id for root in self.root_nodes):
+                self.current_path[user_id] = [node_id]
+            else:
+                return None, False
+        else:
+            parent_node = self.get_node(current_path[-1])
+            if parent_node and any(child.id == node_id for child in parent_node.children):
+                self.current_path[user_id].append(node_id)
+            else:
+                return None, False
+
+        is_question = target_node.node_type == MenuNodeType.QUESTION
+        return target_node, is_question
+
+    def go_back(self, user_id: int) -> bool:
+        current_path = self.current_path.get(user_id, [])
+        if current_path:
+            current_path.pop()
+            return True
+        return False
+
+    def reset_navigation(self, user_id: int):
+        if user_id in self.current_path:
+            del self.current_path[user_id]
+
+    def get_breadcrumb(self, user_id: int) -> str:
+        current_path = self.current_path.get(user_id, [])
+        if not current_path:
+            return "📚 Частые вопросы"
+
+        breadcrumb = "📚 "
+        for i, node_id in enumerate(current_path):
+            node = self.get_node(node_id)
+            if node:
+                if i > 0:
+                    breadcrumb += " → "
+                breadcrumb += node.title
